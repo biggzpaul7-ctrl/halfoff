@@ -23,6 +23,18 @@ LOCKED_ROLE_ID = 1576838712271306863  # can't order while orders are not open
 FAKE_VOUCH_CHANNEL_ID = 1576838723352662158
 FAKE_ORDER_CHANNEL_ID = 1576859705794494464
 
+REWARD_CATEGORY = "REWARDS FOR BIGBACKS"
+REWARD_CHANNELS = ("faq", "rewards", "invites")
+
+# (invites needed, description, tally label)
+MILESTONES = [
+    (10, "10% extra off every order", "10% EXTRA OFF"),
+    (20, "1x free order", "1x FREE ORDER"),
+    (30, "2x free order", "2x FREE ORDER"),
+    (50, "3x free order + mystery prize", "3x FREE + MYSTERY PRIZE"),
+    (80, "5x free order + $25 + mystery prize", "5x FREE + $25 + MYSTERY"),
+]
+
 STATES = {
     "open": ("🟢", "ORDERS OPEN", "Orders open.", "Tap **Uber Eats** in {order}."),
     "closed": ("🔴", "ORDERS CLOSED", "Orders are closed.", "We'll be back — watch <#{ann}>."),
@@ -126,6 +138,33 @@ def level_of(xp):
 def level_progress(xp):
     into = xp % 250
     return into, 250
+
+
+def invites_all(gid):
+    return load_data().get("invites", {}).get(str(gid), {})
+
+
+def invites_of(gid, uid):
+    return invites_all(gid).get(str(uid), {"count": 0, "invited": []})
+
+
+def record_invite(gid, inviter_id, member_id):
+    d = load_data()
+    inv = d.setdefault("invites", {}).setdefault(str(gid), {})
+    entry = inv.setdefault(str(inviter_id), {"invited": []})
+    if str(member_id) in entry["invited"]:
+        return len(entry["invited"]), False
+    entry["invited"].append(str(member_id))
+    entry["count"] = len(entry["invited"])
+    save_data(d)
+    return entry["count"], True
+
+
+def inviter_of(gid, member_id):
+    for uid, info in invites_all(gid).items():
+        if str(member_id) in info.get("invited", []):
+            return int(uid)
+    return None
 
 
 # ---------------------------------------------------------------- helpers
@@ -260,6 +299,170 @@ def build_restaurants():
                    "• IHOP\n• Tropical Smoothie Cafe\n• Wingstop — *65% off · pickup only*")
     e.set_footer(text=f"{BRAND} • restaurants")
     return e
+
+
+def build_rewards_board(guild):
+    data = invites_all(guild.id)
+    rows = sorted(data.items(), key=lambda kv: -len(kv[1].get("invited", [])))
+    top = len(rows[0][1]["invited"]) if rows else 0
+
+    e = base_embed("🏆 BIGBACK REWARD TALLY",
+                   "**Invites → what you unlock.** Bars show the current server leader.\n"
+                   "Rewards stack on top of the 65% off. Nothing is capped.")
+    for need, desc, tag in MILESTONES:
+        reached = top >= need
+        filled = round(min(top, need) / need * 12)
+        e.add_field(
+            name=f"{'✅' if reached else '▫️'} **{need} invites** — {tag}",
+            value=f"`{'█' * filled}{'░' * (12 - filled)}` {min(top, need)}/{need}\n{desc}",
+            inline=False)
+
+    lines = []
+    for i, (uid, info) in enumerate(rows[:10], 1):
+        m = guild.get_member(int(uid))
+        lines.append(f"`#{i}` {m.mention if m else f'<@{uid}>'} — **{len(info['invited'])}** invite(s)")
+    e.add_field(name="📊 LEADERBOARD",
+                value="\n".join(lines) or "*Nothing tracked yet — be the first.*", inline=False)
+    e.set_footer(text=f"{BRAND} • rewards")
+    return e
+
+
+async def refresh_rewards(guild):
+    if not guild:
+        return
+    await safe_upsert(guild, "rewards_message", "rewards_channel", "rewards",
+                      lambda f: f.endswith(f"{BRAND} • rewards"), build_rewards_board)
+
+
+async def announce_invite(guild, inviter, member, count):
+    ch = guild.get_channel(gkey(guild.id, "invites_channel") or 0)
+    if not ch:
+        return
+    e = base_embed("📨 INVITE TRACKED",
+                   f"**{inviter.display_name}** is now at **{count}** invite{'s' if count != 1 else ''}.\n"
+                   f"They invited {member.mention}.")
+    nxt = next(((n, d) for n, d, _ in MILESTONES if n > count), None)
+    e.add_field(name="Next reward",
+                value=f"{nxt[0] - count} more invite(s) → **{nxt[1]}**" if nxt
+                else "Max tier reached — everything unlocked.", inline=False)
+    e.set_footer(text=f"{BRAND} • {count} invite(s)")
+    await ch.send(embed=e, file=logo())
+
+    if count in [n for n, _, _ in MILESTONES]:
+        tier = next(d for n, d, _ in MILESTONES if n == count)
+        celebrate = base_embed("🎉 MILESTONE HIT",
+                               f"{inviter.mention} just hit **{count} invites** and unlocked **{tier}**.")
+        celebrate.set_footer(text=f"{BRAND} • milestone")
+        await ch.send(embed=celebrate, file=logo())
+
+
+async def grant_milestones(guild, member, count):
+    for need, _, _ in MILESTONES:
+        if count < need:
+            continue
+        role = discord.utils.get(guild.roles, name=f"Reward • {need}")
+        if role and role not in member.roles:
+            try:
+                await member.add_roles(role, reason=f"invite milestone {need}")
+            except discord.HTTPException:
+                pass
+
+
+async def build_rewards(guild, ro, merge):
+    """Create the whole reward section. Safe to re-run — reuses whatever exists."""
+    cat = discord.utils.get(guild.categories, name=REWARD_CATEGORY)
+    if not cat:
+        cat = await guild.create_category(REWARD_CATEGORY, overwrites=merge({}),
+                                          reason="reward system setup")
+    else:
+        await cat.edit(overwrites=merge({}), reason="reward system setup")
+
+    made = {}
+    for name in REWARD_CHANNELS:
+        ch = discord.utils.find(lambda c: c.name == name and c.category == cat, guild.text_channels)
+        if not ch:
+            ch = await guild.create_text_channel(name, category=cat, overwrites=merge(ro),
+                                                 topic=f"{BRAND} • rewards • {name}",
+                                                 reason="reward system setup")
+        else:
+            await ch.edit(overwrites=merge(ro), reason="reward system setup")
+        made[name] = ch
+
+    gkey(guild.id, "rewards_channel", made["rewards"].id)
+    gkey(guild.id, "invites_channel", made["invites"].id)
+
+    for need, _, _ in MILESTONES:
+        rname = f"Reward • {need}"
+        r = discord.utils.get(guild.roles, name=rname)
+        if not r:
+            await guild.create_role(name=rname, colour=discord.Color(COLOR),
+                                    mentionable=False, reason="reward tier")
+        else:
+            await r.edit(colour=discord.Color(COLOR), reason="reward tier")
+
+    faq = made["faq"]
+    if not [m async for m in faq.history(limit=1)]:
+        msg = await faq.send(embed=base_embed(
+            "🎁 REWARDS FOR BIGBACKS",
+            "**The biggest discounts in this server aren't bought. They're earned.**\n\n"
+            "Every person you pull into Munchies is a permanent mark on your tally. Invite them, "
+            "and once they're in, push us outside the server too — group chats, other servers, "
+            "TikTok, Twitter, wherever you eat. Real invites count, and they stack on top of the 65%.\n\n"
+            "**WHAT IT GETS YOU**\n"
+            "• **10% extra off** every order at 10 invites\n"
+            "• **Free orders** start at 20 and keep climbing\n"
+            "• **3x free orders + a mystery prize** at the top tiers\n"
+            "• **$25 cash** plus a **5x free order** run at 80\n\n"
+            "**HOW IT WORKS**\n"
+            "1. Run **`!myinvite`** in the invites channel — the bot DMs your personal link.\n"
+            "2. Send it to people who actually order food.\n"
+            "3. Every join is logged automatically with who joined on your link.\n"
+            "4. Your tally updates the second it lands — no screenshots, no claiming.\n\n"
+            "**RULES**\n"
+            "• Alt accounts and invite-farming don't count.\n"
+            "• People have to stay in the server for the invite to hold.\n"
+            "• Rewards apply per order, one reward per order.\n"
+            "• Promoting for us outside the server counts too — prove it to a chef.\n\n"
+            "**This is the cheapest food in here and the only way to get it free. Start inviting.**"),
+            file=logo())
+        try:
+            await msg.pin()
+        except discord.HTTPException:
+            pass
+
+    inv = made["invites"]
+    if not [m async for m in inv.history(limit=1)]:
+        msg = await inv.send(embed=base_embed(
+            "📨 INVITE TRACKER",
+            "Every invite gets logged here — who invited, who joined, running total.\n\n"
+            "**Type `!myinvite` to get your link.** It's yours, it never expires, and every join on it "
+            "is credited to you automatically.\n\n"
+            "`!invites` — check your own tally\n"
+            "`!invites @user` — check someone else's"), file=logo())
+        try:
+            await msg.pin()
+        except discord.HTTPException:
+            pass
+
+    await refresh_rewards(guild)
+    return made
+
+
+async def personal_invite(guild, member):
+    """Reuse a member's existing never-expiring invite, or create one."""
+    try:
+        existing = [i for i in await guild.invites()
+                    if i.inviter and i.inviter.id == member.id and i.max_age == 0]
+    except Exception:
+        existing = []
+    if existing:
+        return max(existing, key=lambda i: i.uses)
+
+    ch = guild.get_channel(gkey(guild.id, "invites_channel") or 0) \
+        or discord.utils.get(guild.text_channels, name="invites") \
+        or guild.system_channel or guild.text_channels[0]
+    return await ch.create_invite(max_age=0, max_uses=0, unique=True,
+                                  reason=f"reward invite for {member}")
 
 
 # ---------------------------------------------------------------- modals
@@ -433,6 +636,13 @@ class OrderPanel(discord.ui.View):
 class Munchies(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
+        self.invites = {}
+
+    async def cache_invites(self, guild):
+        try:
+            self.invites[guild.id] = {i.code: i.uses for i in await guild.invites()}
+        except Exception:
+            self.invites[guild.id] = {}
 
     async def setup_hook(self):
         self.add_view(OrderPanel())
@@ -452,8 +662,10 @@ class Munchies(commands.Bot):
                 await self.tree.sync(guild=guild)
             except Exception as exc:
                 print("sync failed", exc)
+            await self.cache_invites(guild)
             await refresh_boards(guild)
             await sync_panel(guild)
+            await refresh_rewards(guild)
 
 
 bot = Munchies()
@@ -522,6 +734,7 @@ async def sync_panel(guild):
 async def ensure_panels(guild):
     await sync_panel(guild)
     await refresh_boards(guild)
+    await refresh_rewards(guild)
 
 
 @bot.listen("on_message")
@@ -558,6 +771,61 @@ async def on_member_update(before, after):
         role = chef_role(after.guild)
         if role and (role in before.roles or role in after.roles):
             await refresh_boards(after.guild)
+
+
+@bot.event
+async def on_invite_create(invite):
+    await bot.cache_invites(invite.guild)
+
+
+@bot.event
+async def on_invite_delete(invite):
+    await bot.cache_invites(invite.guild)
+
+
+@bot.event
+async def on_member_join(member):
+    guild = member.guild
+    if member.bot:
+        return
+
+    await asyncio.sleep(2)
+    inviter, code = None, None
+    cached = bot.invites.get(guild.id, {})
+    try:
+        fresh = await guild.invites()
+    except Exception:
+        fresh = []
+    for inv in fresh:
+        if inv.inviter and inv.uses > cached.get(inv.code, 0):
+            inviter, code = inv.inviter, inv.code
+            break
+    bot.invites[guild.id] = {i.code: i.uses for i in fresh}
+
+    if not inviter or inviter.id == member.id:
+        ch = guild.get_channel(gkey(guild.id, "invites_channel") or 0)
+        if ch:
+            await ch.send(embed=base_embed(
+                "📨 JOIN — NO INVITE MATCHED",
+                f"{member.mention} joined but no invite link could be matched "
+                "(vanity URL, expired link, or Discord lag)."), file=logo())
+        return
+
+    count, is_new = record_invite(guild.id, inviter.id, member.id)
+    if not is_new:
+        return
+    await announce_invite(guild, inviter, member, count)
+    await grant_milestones(guild, inviter, count)
+    await refresh_rewards(guild)
+
+
+@bot.event
+async def on_member_remove(member):
+    if member.bot:
+        return
+    inviter_id = inviter_of(member.guild.id, member.id)
+    if inviter_id:
+        await refresh_rewards(member.guild)
 
 
 # ---------------------------------------------------------------- state
@@ -789,6 +1057,103 @@ async def close_cmd(ctx):
     await ctx.channel.delete()
 
 
+# ---------------------------------------------------------------- rewards
+@bot.command(name="invites")
+@commands.guild_only()
+async def invites_cmd(ctx, member: discord.Member = None):
+    target = member or ctx.author
+    info = invites_of(ctx.guild.id, target.id)
+    count = len(info["invited"])
+    nxt = next(((n, d) for n, d, _ in MILESTONES if n > count), None)
+
+    e = base_embed(f"📨 {target.display_name}",
+                   f"**{count}** invite(s) tracked.\n"
+                   + (f"**{nxt[0] - count}** more → **{nxt[1]}**" if nxt else "**Max tier unlocked.**"))
+    if info["invited"]:
+        names = []
+        for uid in info["invited"][-10:]:
+            m = ctx.guild.get_member(int(uid))
+            names.append(m.display_name if m else f"`{uid}`")
+        e.add_field(name="Invited", value="\n".join(names), inline=False)
+    e.set_footer(text=f"{BRAND} • invites")
+    await ctx.reply(embed=e, file=logo(), mention_author=False)
+
+
+@bot.command(name="myinvite")
+@commands.guild_only()
+async def myinvite(ctx):
+    try:
+        inv = await personal_invite(ctx.guild, ctx.author)
+    except discord.Forbidden:
+        return await ctx.reply("I need **Manage Server** to make invite links.", mention_author=False)
+
+    info = invites_of(ctx.guild.id, ctx.author.id)
+    count = len(info["invited"])
+    nxt = next(((n, d) for n, d, _ in MILESTONES if n > count), None)
+
+    e = base_embed("🔗 YOUR INVITE LINK",
+                   f"`{inv.url}`\n\n**{count}** invite(s) tracked."
+                   + (f"\n**{nxt[0] - count}** more → **{nxt[1]}**" if nxt else "\n**Max tier unlocked.**"))
+    e.set_footer(text=f"{BRAND} • invite")
+    await ctx.reply(embed=e, file=logo(), mention_author=False)
+
+
+@bot.command(name="rewardsetup")
+@commands.guild_only()
+async def rewardsetup(ctx):
+    guild = ctx.guild
+    if not any(r.id == ADMIN_ROLE_ID for r in ctx.author.roles) \
+            and not ctx.author.guild_permissions.administrator:
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    me = guild.me
+    if not me.guild_permissions.manage_channels:
+        return await ctx.reply("I need **Manage Channels** to build this.", mention_author=False)
+    if not me.guild_permissions.manage_guild:
+        return await ctx.reply("I need **Manage Server** so invite links can be created and tracked.",
+                               mention_author=False)
+
+    await ctx.reply("Building **REWARDS FOR BIGBACKS**…", mention_author=False)
+
+    everyone = guild.default_role
+    ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
+                                                read_message_history=True)}
+
+    def merge(base):
+        d = dict(base)
+        d[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                            manage_channels=True, manage_messages=True,
+                                            embed_links=True, attach_files=True)
+        return d
+
+    made = await build_rewards(guild, ro, merge)
+
+    await ctx.send(
+        f"Done. Built **{REWARD_CATEGORY}** → {made['faq'].mention}, "
+        f"{made['rewards'].mention}, {made['invites'].mention}.\n"
+        f"{len(MILESTONES)} reward roles created. Tracker is live — run `!myinvite` to test a link.",
+        delete_after=60)
+
+
+@bot.command(name="inviteseed")
+@commands.guild_only()
+async def inviteseed(ctx, member: discord.Member, count: int = 10):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    d = load_data()
+    inv = d.setdefault("invites", {}).setdefault(str(ctx.guild.id), {})
+    entry = inv.setdefault(str(member.id), {"invited": []})
+    pool = [m for m in ctx.guild.members if not m.bot and m.id != member.id]
+    for m in pool[:count]:
+        if str(m.id) not in entry["invited"]:
+            entry["invited"].append(str(m.id))
+    entry["count"] = len(entry["invited"])
+    save_data(d)
+    await grant_milestones(ctx.guild, member, entry["count"])
+    await refresh_rewards(ctx.guild)
+    await ctx.reply(f"{member.display_name} → **{entry['count']}** invites.", mention_author=False)
+
+
 # ---------------------------------------------------------------- slash
 @bot.tree.command(name="vouch", description="Leave a vouch and earn XP")
 @app_commands.describe(message="What happened", stars="1 to 5", proof="Optional screenshot")
@@ -870,6 +1235,8 @@ async def setup(ctx):
         await guild.create_category("TICKETS", overwrites=merge(
             {everyone: discord.PermissionOverwrite(view_channel=False)}))
 
+    await build_rewards(guild, ro, merge)
+
     gkey(guild.id, "order_channel", made["order-here"].id)
     gkey(guild.id, "status_channel", made["status"].id)
     gkey(guild.id, "chefs_channel", made["chefs-on-duty"].id)
@@ -892,7 +1259,7 @@ async def setup(ctx):
 
     await ensure_panels(guild)
     await refresh_boards(guild)
-    await ctx.send(f"Done. Roles, channels, panels and status board are live. Panel: {made['order-here'].mention}",
+    await ctx.send(f"Done. Roles, channels, panels, status board and rewards are live. Panel: {made['order-here'].mention}",
                    delete_after=30)
 
 
