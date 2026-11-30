@@ -54,7 +54,8 @@ PRODUCTS = {
         "cost": 0.25,
         "min_fields": 4,
         "otp": "Doordash",
-        "blurb": "Fresh DoorDash account with **40% off** promo already attached. Login in Safari with Advanced Tracking on, clear website data first, and use a **new VCC**.",
+        "short": "40% off promo claimed at signup",
+        "blurb": "Fresh DoorDash account with **40% off** already attached. Login in Safari with Advanced Tracking on, clear website data first, and use a **new VCC**.",
     },
     "tacobell": {
         "label": "Taco Bell Reward",
@@ -64,7 +65,8 @@ PRODUCTS = {
         "cost": 0.25,
         "min_fields": 2,
         "otp": "TacoBell",
-        "blurb": "Taco Bell account carrying a **Free Welcome Reward**. Email only — you pull the login code with `!otp`.",
+        "short": "Free Welcome Reward claimed at signup",
+        "blurb": "Taco Bell account carrying a **Free Welcome Reward**. Email only — you pull the login code yourself.",
     },
     "cfa": {
         "label": "Chick-fil-A Reward",
@@ -74,8 +76,34 @@ PRODUCTS = {
         "cost": 1.50,
         "min_fields": 3,
         "otp": "ChickFA",
-        "blurb": "Chick-fil-A account carrying a **free item reward** with a long expiry. Pull the login code with `!otp`.",
+        "short": "free item reward claimed at signup",
+        "blurb": "Chick-fil-A account carrying a **free item reward** with a long expiry. You pull the login code yourself.",
     },
+}
+
+SEED_STOCK = {
+    "doordash": [
+        "asucena8525072003@hotmail.com|cnnBoXvSak6jfEn6|9515461915|40%",
+        "syerraalyissa200@hotmail.com|5l5jodfZcMDUYndX|2627225965|40%",
+        "kerringeovany19112004@hotmail.com|MsonpHmkvBbAM3n0|7605883358|40%",
+        "belkisloma7064@outlook.com|nFOmCMJMDMtoEADQ|6402346774|40%",
+        "gaigeiann9056@hotmail.com|dQ1cNp3PpIBjKRQc|7076075819|40%",
+        "giovanakadie909@outlook.com|oqWWD0POFKsft2bI|2193397067|40%",
+        "lucretiaazyria21051997@hotmail.com|z6RG4b0mTC1XTdjX|2513534266|40%",
+        "beverleylarita04052003@hotmail.com|4ptXEzB8EIYdzlWJ|6802957279|40%",
+        "mikailahlasondra5269@hotmail.com|mPFRpAZRx2Bxki5P|2705965611|40%",
+        "artelialaniqua3743@hotmail.com|xLgTNoVNN1GwXeK7|5408214966|40%",
+    ],
+    "tacobell": [
+        "kelmankorzenski9185@hotmail.com|Free Welcome Reward",
+        "kashyrajhon7768@hotmail.com|Free Welcome Reward",
+        "sherryannsiara570@hotmail.com|Free Welcome Reward",
+        "everleighkeyana9567@hotmail.com|Free Welcome Reward",
+        "opheliaasjha586@hotmail.com|Free Welcome Reward",
+    ],
+    "cfa": [
+        "amairaelohim236@hotmail.com|!215stc59#S|2 ct Chick-fil-A Chick-n-Strips® or 5 ct Chick-fil-A® Nuggets:2026-12-12",
+    ],
 }
 
 STATES = {
@@ -282,6 +310,13 @@ def order_get(note):
     return orders_all().get(note)
 
 
+def seed_stock(product):
+    if stock_all(product):
+        return 0
+    good = [l for l in SEED_STOCK[product] if parse_line(product, l)]
+    return len(stock_add(product, good))
+
+
 # ---------------------------------------------------------------- parse / mask
 def mask(s):
     s = (s or "").strip()
@@ -458,26 +493,24 @@ def build_shop(product):
     cfg = PRODUCTS[product]
     stock = stock_all(product)
 
-    e = base_embed(f"{cfg['emoji']} {cfg['label'].upper()}",
-                   f"**${cfg['price']:,.2f} each**\n\n{cfg['blurb']}\n\n"
-                   f"**STOCK: {len(stock)}**")
+    e = base_embed(f"{cfg['emoji']} {cfg['label']}",
+                   f"**Account price:** `${cfg['price']:,.2f}` · {cfg['short']}\n"
+                   f"**Sign-in OTP:** live — pull a fresh code from **My accounts**\n\n"
+                   f"**Stock: {len(stock)}**")
     if stock:
-        e.add_field(name="In stock right now",
+        e.add_field(name="In stock",
                     value="\n".join(preview(product, l) for l in stock[:8])
                     + (f"\n*+{len(stock) - 8} more*" if len(stock) > 8 else ""),
                     inline=False)
     else:
-        e.add_field(name="In stock right now", value="**Out of stock** — hit Notify and you'll be pinged.",
+        e.add_field(name="In stock", value="**Out of stock** — hit Notify me and you'll be pinged.",
                     inline=False)
 
-    e.add_field(name="How buying works", value=(
-        "1. Tap **Cash App** below\n"
-        "2. Send the exact amount to `" + CASHAPP_TAG + "`\n"
-        "3. **Put the note the bot gives you in the payment**\n"
-        "4. Tap **I've sent it**\n\n"
-        "⚠️ **No note = no delivery.** Send with the note every time."), inline=False)
-    e.add_field(name="Other methods", value="Venmo · Zelle · Apple Pay — tap the button and a chef opens a ticket.",
-                inline=False)
+    e.add_field(name="How it works", value=(
+        f"1. **Buy account** — send the exact amount to `{CASHAPP_TAG}` with the note the bot gives you.\n"
+        "2. The account is DM'd to you the second you confirm.\n"
+        "3. Need a login code? **My accounts** → pull a fresh OTP.\n\n"
+        "⚠️ **No note = no account.** Payments without a note are lost."), inline=False)
     e.set_footer(text=f"{BRAND} • shop • {product}")
     return e
 
@@ -489,7 +522,7 @@ def build_payinfo():
                    f"**Venmo**\n`{VENMO_TAG}`\n\n"
                    f"**Zelle**\n`{ZELLE_TAG}`\n\n"
                    f"**Apple Pay**\n`{APPLEPAY_TAG}`\n\n"
-                   "Venmo / Zelle / Apple Pay go through a ticket — a chef confirms and delivers manually.\n\n"
+                   "Venmo / Zelle / Apple Pay go through a sales ticket — a chef confirms and delivers manually.\n\n"
                    "⚠️ **Cash App payments without a note are lost.** No note, no account.")
     e.set_footer(text=f"{BRAND} • payment info")
     return e
@@ -529,16 +562,43 @@ async def refresh_rewards(guild):
 
 
 async def refresh_shop(guild, product):
+    """Force the shop panel to exist in its channel: edit it, or post it if missing."""
     if not guild:
-        return
-    await safe_upsert(guild, f"shop_{product}", f"shop_{product}_channel", PRODUCTS[product]["channel"],
-                      lambda f, p=product: f == f"{BRAND} • shop • {p}",
-                      lambda g, p=product: build_shop(p), view=ShopView(product))
+        return False
+    ch = guild.get_channel(gkey(guild.id, f"shop_{product}_channel") or 0) \
+        or discord.utils.get(guild.text_channels, name=PRODUCTS[product]["channel"])
+    if not ch:
+        print("no shop channel for", product)
+        return False
+    gkey(guild.id, f"shop_{product}_channel", ch.id)
+
+    footer = f"{BRAND} • shop • {product}"
+    found = None
+    async for m in ch.history(limit=60):
+        if m.author.id == guild.me.id and m.embeds and (m.embeds[0].footer.text or "") == footer:
+            found = m
+            break
+
+    if found:
+        try:
+            await found.edit(embed=build_shop(product), attachments=[logo()], view=ShopView(product))
+            return True
+        except discord.HTTPException as exc:
+            print("shop edit failed", product, repr(exc))
+
+    try:
+        await ch.send(embed=build_shop(product), file=logo(), view=ShopView(product))
+        return True
+    except discord.HTTPException as exc:
+        print("shop post failed", product, repr(exc))
+        return False
 
 
 async def refresh_all_shops(guild):
+    out = {}
     for product in PRODUCTS:
-        await refresh_shop(guild, product)
+        out[product] = await refresh_shop(guild, product)
+    return out
 
 
 async def announce_invite(guild, inviter, member, count):
@@ -741,7 +801,6 @@ DM_BUILDERS = {"doordash": ddg_dm, "tacobell": taco_dm, "cfa": cfa_dm}
 
 
 async def deliver(bot_user, product, line):
-    """DM the buyer their account plus an OTP button. Returns True if delivered."""
     try:
         await bot_user.send(embed=DM_BUILDERS[product](line), file=logo(),
                             view=OTPButton(product, parse_line(product, line)[0]))
@@ -759,17 +818,9 @@ class BuyButton(discord.ui.Button):
 
     async def callback(self, itx):
         product = self.product
-        if self.key != "cash":
-            ch = await open_ticket(itx, f"{PRODUCTS[product]['emoji']} AUTO — {PRODUCTS[product]['label'].upper()}", [
-                ("Product", PRODUCTS[product]["label"]),
-                ("Price", f"${PRODUCTS[product]['price']:,.2f}"),
-                ("Method", self.key.capitalize())])
-            return await itx.response.send_message(
-                f"Ticket opened → {ch.mention}. A chef confirms payment and delivers there.", ephemeral=True)
-
         if not stock_all(product):
-            return await itx.response.send_message("Out of stock right now — hit **Notify** and you'll be pinged.",
-                                                   ephemeral=True)
+            return await itx.response.send_message(
+                "Out of stock right now — hit **Notify me** and you'll be pinged.", ephemeral=True)
 
         d = load_data()
         d["order_seq"] = d.get("order_seq", 0) + 1
@@ -784,7 +835,7 @@ class BuyButton(discord.ui.Button):
                        f"**Amount**\n`${PRODUCTS[product]['price']:,.2f}`\n\n"
                        f"**Send to**\n`{CASHAPP_TAG}`\n\n"
                        f"**NOTE — copy this exactly**\n`{note}`\n\n"
-                       "Cash App → enter amount → paste the note in the **For/Note** field → send.\n"
+                       "Cash App → enter the amount → paste the note in the **For** field → send.\n"
                        "Then tap **I've sent it**.")
         e.set_footer(text=f"{BRAND} • {note}")
         await itx.response.send_message(embed=e, file=logo(), ephemeral=True,
@@ -809,7 +860,8 @@ class ConfirmView(discord.ui.View):
 
         await itx.response.defer(ephemeral=True, thinking=True)
         await fulfill(itx.guild, self.note)
-        await itx.followup.send("Delivered to your DMs. Check `!otp` if you need a login code.", ephemeral=True)
+        await itx.followup.send("Delivered to your DMs. Use **My accounts** if you need a login code.",
+                                ephemeral=True)
 
 
 class NotifyButton(discord.ui.Button):
@@ -823,13 +875,63 @@ class NotifyButton(discord.ui.Button):
         await itx.response.send_message("You'll be pinged when this is restocked.", ephemeral=True)
 
 
+class MyAccountsButton(discord.ui.Button):
+    def __init__(self, product):
+        super().__init__(label="My accounts", style=discord.ButtonStyle.secondary,
+                         custom_id=f"shop:mine:{product}")
+        self.product = product
+
+    async def callback(self, itx):
+        mine = [x for x in purchases_of(itx.user.id) if x["product"] == self.product]
+        if not mine:
+            return await itx.response.send_message("You haven't bought this one yet.", ephemeral=True)
+        view = discord.ui.View(timeout=300)
+        view.add_item(OTPAccountSelect(self.product, mine[-25:]))
+        await itx.response.send_message("Pick an account to pull a fresh login code.",
+                                        view=view, ephemeral=True)
+
+
+class CashAppButton(discord.ui.Button):
+    def __init__(self, product):
+        super().__init__(label="Cash App", emoji="💵", style=discord.ButtonStyle.primary,
+                         custom_id=f"shop:cash:{product}")
+        self.product = product
+
+    async def callback(self, itx):
+        cfg = PRODUCTS[self.product]
+        e = base_embed("💵 CASH APP", f"**Send to**\n`{CASHAPP_TAG}`\n\n"
+                                      f"**Amount** — `${cfg['price']:,.2f}`\n\n"
+                                      "Tap **Buy account** first, the bot gives you a unique note. "
+                                      "Paste that note in the **For** field and send.\n\n"
+                                      "⚠️ **No note = no account.**")
+        e.set_footer(text=f"{BRAND} • cash app")
+        await itx.response.send_message(embed=e, file=logo(), ephemeral=True)
+
+
+class SalesTicketButton(discord.ui.Button):
+    def __init__(self, product):
+        super().__init__(label="Sales ticket", emoji="🎫", style=discord.ButtonStyle.secondary,
+                         custom_id=f"shop:ticket:{product}")
+        self.product = product
+
+    async def callback(self, itx):
+        cfg = PRODUCTS[self.product]
+        ch = await open_ticket(itx, f"{cfg['emoji']} AUTO — {cfg['label'].upper()}", [
+            ("Product", cfg["label"]),
+            ("Price", f"${cfg['price']:,.2f}"),
+            ("Stock", str(len(stock_all(self.product))))])
+        await itx.response.send_message(f"Ticket opened → {ch.mention}.", ephemeral=True)
+
+
 class ShopView(discord.ui.View):
     def __init__(self, product):
         super().__init__(timeout=None)
-        self.add_item(BuyButton(product, "Cash App", "cash", discord.ButtonStyle.success, "💵"))
-        self.add_item(BuyButton(product, "Venmo", "venmo", discord.ButtonStyle.primary, "💜"))
-        self.add_item(BuyButton(product, "Zelle", "zelle", discord.ButtonStyle.primary, "🏦"))
-        self.add_item(BuyButton(product, "Apple Pay", "applepay", discord.ButtonStyle.primary, ""))
+        price = PRODUCTS[product]["price"]
+        self.add_item(BuyButton(product, f"Buy account — ${price:,.2f}", "buy",
+                                discord.ButtonStyle.success, "🛒"))
+        self.add_item(MyAccountsButton(product))
+        self.add_item(CashAppButton(product))
+        self.add_item(SalesTicketButton(product))
         self.add_item(NotifyButton(product))
 
 
@@ -861,19 +963,19 @@ async def fulfill(guild, note):
         return
     product = order["product"]
     line = stock_pop(product)
+    buyer = guild.get_member(order["user"])
 
     if not line:
         order["status"] = "outofstock"
         order_set(note, order)
-        buyer = guild.get_member(order["user"])
         if buyer:
             try:
                 await buyer.send(f"Your order `{note}` went out of stock. A chef will sort it out.")
             except discord.Forbidden:
                 pass
+        await refresh_shop(guild, product)
         return
 
-    buyer = guild.get_member(order["user"])
     delivered = bool(buyer) and await deliver(buyer, product, line)
     order["status"] = "delivered" if delivered else "dmd-failed"
     order["line"] = line
@@ -883,11 +985,12 @@ async def fulfill(guild, note):
     log = guild.get_channel(gkey(guild.id, "auto_log_channel") or 0)
     if log:
         e = base_embed("🧾 AUTO CHECKOUT",
-                       f"**Buyer** {f'<@{order["user"]}>' if False else buyer.mention if buyer else order['user']}")
+                       f"**Buyer** {buyer.mention if buyer else order['user']}")
         e.add_field(name="Product", value=PRODUCTS[product]["label"], inline=True)
         e.add_field(name="Amount", value=f"${order['price']:,.2f}", inline=True)
         e.add_field(name="Note", value=f"`{note}`", inline=True)
-        e.add_field(name="Status", value=f"**{order['status']}**" + ("" if delivered else " — DM the buyer manually"), inline=False)
+        e.add_field(name="Status", value=f"**{order['status']}**"
+                    + ("" if delivered else " — DM the buyer manually"), inline=False)
         e.add_field(name="Account", value=f"`{line[:1000]}`", inline=False)
         e.add_field(name="Void", value=f"`!deny {note}` restocks it if the money never landed", inline=False)
         e.set_footer(text=f"{BRAND} • checkout")
@@ -1009,7 +1112,7 @@ class RestockModal(discord.ui.Modal):
         super().__init__(title=f"Restock • {PRODUCTS[product]['label']}")
         self.product = product
         self.body.placeholder = {
-            "doordash": "email|password|phone|promo|",
+            "doordash": "email|password|phone|promo",
             "tacobell": "email|reward",
             "cfa": "email|password|reward:expiry",
         }[product]
@@ -1090,7 +1193,7 @@ class OTPAccountSelect(discord.ui.Select):
         code = await pull_otp(self.product, email)
         if not code:
             return await itx.followup.send(
-                f"No code yet for `{mask(email)}`. Trigger the login on the site, then run `!otp` again.")
+                f"No code yet for `{mask(email)}`. Trigger the login on the site, then open My accounts again.")
         await itx.followup.send(embed=base_embed("🔑 LOGIN CODE", f"**{code}**\nfor `{email}`"), file=logo())
 
 
@@ -1617,6 +1720,8 @@ async def autosetup(ctx):
     cat = discord.utils.get(guild.categories, name=AUTO_CATEGORY)
     if not cat:
         cat = await guild.create_category(AUTO_CATEGORY, overwrites=merge({}), reason="auto system")
+    else:
+        await cat.edit(overwrites=merge({}), reason="auto system")
 
     made = {}
     for product, cfg in PRODUCTS.items():
@@ -1626,13 +1731,19 @@ async def autosetup(ctx):
             ch = await guild.create_text_channel(cfg["channel"], category=cat, overwrites=merge(ro),
                                                  topic=f"{BRAND} • {cfg['label']} • ${cfg['price']:.2f}",
                                                  reason="auto system")
+        else:
+            await ch.edit(overwrites=merge(ro), topic=f"{BRAND} • {cfg['label']} • ${cfg['price']:.2f}",
+                          reason="auto system")
         made[product] = ch
         gkey(guild.id, f"shop_{product}_channel", ch.id)
+        seed_stock(product)
 
     pay = discord.utils.find(lambda c: c.name == AUTO_PAY_CHANNEL and c.category == cat, guild.text_channels)
     if not pay:
         pay = await guild.create_text_channel(AUTO_PAY_CHANNEL, category=cat, overwrites=merge(ro),
                                               reason="auto system")
+    else:
+        await pay.edit(overwrites=merge(ro), reason="auto system")
 
     log = discord.utils.find(lambda c: c.name == AUTO_LOG_CHANNEL and c.category == cat, guild.text_channels)
     if not log:
@@ -1649,9 +1760,24 @@ async def autosetup(ctx):
                                         "`!deny <note>` restocks an order if the money never landed."),
                        file=logo())
 
-    await refresh_all_shops(guild)
-    await ctx.send(f"Done. {', '.join(c.mention for c in made.values())} · {pay.mention} · {log.mention}",
-                   delete_after=45)
+    posted = await refresh_all_shops(guild)
+
+    await ctx.send(
+        "Done.\n"
+        + "\n".join(f"{PRODUCTS[p]['emoji']} {made[p].mention} — panel {'posted' if posted[p] else '**FAILED**'} · "
+                    f"stock `{len(stock_all(p))}`" for p in PRODUCTS)
+        + f"\n{pay.mention} · {log.mention}",
+        delete_after=90)
+
+
+@bot.command(name="panelpost")
+@commands.guild_only()
+async def panelpost(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    posted = await refresh_all_shops(ctx.guild)
+    await ctx.reply("\n".join(f"{PRODUCTS[p]['emoji']} {'ok' if posted[p] else '**failed**'}" for p in PRODUCTS),
+                    mention_author=False)
 
 
 @bot.command(name="restocked")
@@ -1660,6 +1786,16 @@ async def restocked(ctx):
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
     await ctx.reply("Pick a product:", view=RestockView(), mention_author=False)
+
+
+@bot.command(name="seedstock")
+@commands.guild_only()
+async def seedstock(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    added = {p: seed_stock(p) for p in PRODUCTS}
+    await refresh_all_shops(ctx.guild)
+    await ctx.reply("Seeded: " + ", ".join(f"{p} +{n}" for p, n in added.items()), mention_author=False)
 
 
 @bot.command(name="stock")
