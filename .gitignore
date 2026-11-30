@@ -1,0 +1,7 @@
+# Never commit credentials or local runtime data.
+.env
+.env.*
+env.txt
+data.json
+__pycache__/
+*.py[cod]
