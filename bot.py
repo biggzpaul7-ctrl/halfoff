@@ -166,7 +166,7 @@ def build_status(guild):
                    f"**ORDER HERE • {label}**\n\n{line}\n{sub.format(order=f'<#{order}>', ann=ann)}")
     e.add_field(
         name="👨‍🍳 AVAILABLE CHEFS",
-        value="\n".join(f"👨‍🍳 <@{c.id}> — Fast · Uber Eats only · 1 order(s)" for c in chefs)
+        value="\n".join(f"👨‍🍳 <@{c.id}> — Fast · direct & Uber Eats only · 1 order(s)" for c in chefs)
         or "*No chef available*",
         inline=False)
     e.add_field(name="\u200b",
@@ -179,7 +179,7 @@ def build_status(guild):
 def build_chefboard(guild):
     chefs = online_chefs(guild)
     e = base_embed("👨‍🍳 CHEFS ON DUTY")
-    e.description = ("\n".join(f"👨‍🍳 <@{c.id}> — Fast · Uber Eats only · 1 order(s)" for c in chefs)
+    e.description = ("\n".join(f"👨‍🍳 <@{c.id}> — Fast · direct & Uber Eats only · 1 order(s)" for c in chefs)
                      if chefs else "**No chef available**\nA chef appears here the moment one is on duty.")
     e.set_footer(text=f"{BRAND} • {len(chefs)} available")
     return e
