@@ -17,6 +17,7 @@ LOGO = "munchies.png"
 DATA = pathlib.Path("data.json")
 CHEF_ROLE_ID = 1576838709783961621
 ADMIN_ROLE_ID = 1576840404513595534
+LOCKED_ROLE_ID = 1576838712271306863  # can't order while orders are not open
 
 STATES = {
     "open": ("🟢", "ORDERS OPEN", "Orders open.", "Tap **Uber Eats** in {order}."),
@@ -139,6 +140,17 @@ def base_embed(title, desc=""):
     return e
 
 
+def is_locked(member, guild):
+    return state_of(guild) != "open" and any(r.id == LOCKED_ROLE_ID for r in member.roles)
+
+
+async def block_if_locked(itx):
+    if not is_locked(itx.user, itx.guild):
+        return False
+    await itx.response.send_message("🔒 Ordering is locked while chefs are offline.", ephemeral=True)
+    return True
+
+
 # ---------------------------------------------------------------- embeds
 def state_of(guild):
     return gkey(guild.id, "state") or "open"
@@ -229,6 +241,8 @@ class DirectModal(discord.ui.Modal, title=f"{BRAND} • Direct Order"):
     total = discord.ui.TextInput(label="Full checkout price", placeholder="Example: 38.50 after tax and fees")
 
     async def on_submit(self, itx):
+        if await block_if_locked(itx):
+            return
         await itx.response.defer(ephemeral=True, thinking=True)
         try:
             total = money(self.total.value)
@@ -249,6 +263,8 @@ class UberModal(discord.ui.Modal, title=f"{BRAND} • Uber Eats Order"):
     pay = discord.ui.TextInput(label="Payment method", placeholder="Zelle", default="Zelle")
 
     async def on_submit(self, itx):
+        if await block_if_locked(itx):
+            return
         await itx.response.defer(ephemeral=True, thinking=True)
         try:
             total = money(self.total.value)
@@ -361,10 +377,14 @@ class OrderPanel(discord.ui.View):
 
     @discord.ui.button(label="Direct Order", emoji="🛵", style=discord.ButtonStyle.success, custom_id="munch:direct")
     async def direct(self, itx, button):
+        if await block_if_locked(itx):
+            return
         await itx.response.send_modal(DirectModal())
 
     @discord.ui.button(label="Uber Eats", emoji="🔗", style=discord.ButtonStyle.danger, custom_id="munch:uber")
     async def uber(self, itx, button):
+        if await block_if_locked(itx):
+            return
         await itx.response.send_modal(UberModal())
 
     @discord.ui.button(label="Check Price", emoji="🧾", style=discord.ButtonStyle.primary, custom_id="munch:price")
@@ -388,6 +408,10 @@ class Munchies(commands.Bot):
     async def setup_hook(self):
         self.add_view(OrderPanel())
         await self.load_extension("fixissue")
+        # use the versions below instead of any from fixissue.py
+        for command in (online_cmd, offline_cmd):
+            self.remove_command(command.name)
+            self.add_command(command)
 
     async def on_ready(self):
         await self.change_presence(activity=discord.Activity(
@@ -395,76 +419,107 @@ class Munchies(commands.Bot):
         print(f"Logged in as {self.user}")
         for guild in self.guilds:
             try:
+                self.tree.copy_global_to(guild=guild)
                 await self.tree.sync(guild=guild)
             except Exception as exc:
                 print("sync failed", exc)
-            await ensure_panels(guild)
             await refresh_boards(guild)
+            await sync_panel(guild)
 
 
 bot = Munchies()
 
 
+board_lock = asyncio.Lock()
+
+
+async def upsert(guild, key, chan_key, chan_name, marker, builder, view=None):
+    """Keep exactly one copy of a board: edit it, delete extras, or post it."""
+    ch = guild.get_channel(gkey(guild.id, chan_key) or 0) \
+        or discord.utils.get(guild.text_channels, name=chan_name)
+    if not ch:
+        return
+    gkey(guild.id, chan_key, ch.id)
+
+    found = []
+    async for m in ch.history(limit=100):
+        if m.author.id == guild.me.id and m.embeds and marker(m.embeds[0].footer.text or ""):
+            found.append(m)
+    found.sort(key=lambda m: m.id)
+
+    # data.json can be wiped by a redeploy, so read the state back off the status board
+    if key == "status_message" and found and not gkey(guild.id, "state"):
+        text = found[0].embeds[0].description or ""
+        for name, info in STATES.items():
+            if info[1] in text:
+                gkey(guild.id, "state", name)
+
+    kwargs = {"view": view()} if view else {}
+    if found:
+        msg = found[0]
+        await msg.edit(embed=builder(guild), attachments=[logo()], **kwargs)
+        for extra in found[1:]:
+            try:
+                await extra.delete()
+            except discord.NotFound:
+                pass
+    else:
+        msg = await ch.send(embed=builder(guild), file=logo(), **kwargs)
+    gkey(guild.id, key, msg.id)
+
+
+async def safe_upsert(*args, **kwargs):
+    async with board_lock:
+        try:
+            await upsert(*args, **kwargs)
+        except Exception as exc:
+            print("board update failed", args[1], repr(exc))
+
+
 async def refresh_boards(guild):
     if not guild:
         return
-    for key, builder, chan_key in (("status_message", build_status, "status_channel"),
-                                   ("chefs_message", build_chefboard, "chefs_channel")):
-        mid, cid = gkey(guild.id, key), gkey(guild.id, chan_key)
-        if not mid or not cid:
-            continue
-        ch = guild.get_channel(cid)
-        if not ch:
-            continue
-        try:
-            msg = await ch.fetch_message(mid)
-            await msg.edit(embed=builder(guild), attachments=[logo()])
-        except discord.NotFound:
-            gkey(guild.id, key, None)
-            await ensure_panels(guild)
-        except Exception:
-            pass
+    await safe_upsert(guild, "status_message", "status_channel", "status",
+                      lambda f: f == f"{BRAND} • status", build_status)
+    await safe_upsert(guild, "chefs_message", "chefs_channel", "chefs-on-duty",
+                      lambda f: f.startswith(f"{BRAND} • ") and f.endswith(" available"), build_chefboard)
+
+
+async def sync_panel(guild):
+    await safe_upsert(guild, "panel_message", "order_channel", "order-here",
+                      lambda f: f.startswith(f"{BRAND} • order here"), build_panel, view=OrderPanel)
 
 
 async def ensure_panels(guild):
-    order_ch = guild.get_channel(gkey(guild.id, "order_channel") or 0)
-    if order_ch:
-        mid, ok = gkey(guild.id, "panel_message"), False
-        if mid:
-            try:
-                await order_ch.fetch_message(mid)
-                ok = True
-            except Exception:
-                pass
-        if not ok:
-            msg = await order_ch.send(embed=build_panel(guild), file=logo(), view=OrderPanel())
-            gkey(guild.id, "panel_message", msg.id)
-
-    status_ch = guild.get_channel(gkey(guild.id, "status_channel") or 0)
-    if status_ch and not gkey(guild.id, "status_message"):
-        gkey(guild.id, "status_message", (await status_ch.send(embed=build_status(guild), file=logo())).id)
-
-    chefs_ch = guild.get_channel(gkey(guild.id, "chefs_channel") or 0)
-    if chefs_ch and not gkey(guild.id, "chefs_message"):
-        gkey(guild.id, "chefs_message", (await chefs_ch.send(embed=build_chefboard(guild), file=logo())).id)
+    await sync_panel(guild)
+    await refresh_boards(guild)
 
 
-async def repost_panel(guild):
-    ch = guild.get_channel(gkey(guild.id, "order_channel") or 0)
-    if not ch:
+@bot.listen("on_message")
+async def remove_duplicate_replies(message):
+    """If the same reply was sent more than once, keep only the first."""
+    if message.author.id != bot.user.id or not message.reference:
         return
-    old = gkey(guild.id, "panel_message")
-    if old:
-        try:
-            await (await ch.fetch_message(old)).delete()
-        except Exception:
-            pass
-    gkey(guild.id, "panel_message", (await ch.send(embed=build_panel(guild), file=logo(), view=OrderPanel())).id)
+    await asyncio.sleep(1.5)
+    seen = set()
+    try:
+        after = discord.Object(id=message.reference.message_id)
+        async for m in message.channel.history(after=after, limit=50, oldest_first=True):
+            if m.author.id != bot.user.id or not m.reference:
+                continue
+            sig = (m.reference.message_id, m.content)
+            if sig not in seen:
+                seen.add(sig)
+            elif m.id == message.id:
+                await m.delete()
+    except discord.NotFound:
+        pass
 
 
 @bot.event
 async def on_presence_update(before, after):
-    if before.status != after.status:
+    role = chef_role(after.guild)
+    if before.status != after.status and role in after.roles:
         await refresh_boards(after.guild)
 
 
@@ -481,7 +536,7 @@ async def set_state(ctx, state):
     gkey(ctx.guild.id, "state", state)
     emoji, label = STATES[state][:2]
     await refresh_boards(ctx.guild)
-    await repost_panel(ctx.guild)
+    await sync_panel(ctx.guild)
     await ctx.reply(f"{emoji} **{label}**", mention_author=False)
 
 
@@ -499,6 +554,33 @@ async def maintenance(ctx):
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
     await set_state(ctx, "maintenance")
+
+
+@commands.command(name="online")
+@commands.guild_only()
+async def online_cmd(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await set_state(ctx, "open")
+
+
+@commands.command(name="offline")
+@commands.guild_only()
+async def offline_cmd(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await set_state(ctx, "closed")
+
+
+@bot.command()
+@commands.guild_only()
+async def chefcheck(ctx):
+    role = chef_role(ctx.guild)
+    await ctx.reply(
+        f"Chef role found: **{role.name if role else 'NO'}**\n"
+        f"You have it: **{'yes' if role in ctx.author.roles else 'NO'}**\n"
+        f"Your status as the bot sees it: **{ctx.author.status}**", mention_author=False)
+    await refresh_boards(ctx.guild)
 
 
 # ---------------------------------------------------------------- ticket cmds
@@ -689,8 +771,8 @@ async def setup(ctx):
 @bot.command()
 @commands.has_permissions(administrator=True)
 async def panel(ctx):
-    await repost_panel(ctx.guild)
-    await ctx.reply("Panel reposted.", mention_author=False)
+    await sync_panel(ctx.guild)
+    await ctx.reply("Panel updated.", mention_author=False)
 
 
 @bot.command()
