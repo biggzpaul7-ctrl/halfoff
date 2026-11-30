@@ -37,6 +37,12 @@ AUTO_CATEGORY = "AUTOMATED SYSTEM"
 AUTO_LOG_CHANNEL = "checkout-logs"
 AUTO_PAY_CHANNEL = "payment-info"
 
+CHEF_WATCH_SECONDS = 300
+NO_CHEF_TEXT = "**currently no chef — you'll be informed when there's a chef**"
+WATCH_CHANNELS = (("status_channel", "status"),
+                  ("order_channel", "order-here"),
+                  ("chefs_channel", "chefs-on-duty"))
+
 MILESTONES = [
     (10, "10% extra off every order", "10% EXTRA OFF"),
     (20, "1x free order", "1x FREE ORDER"),
@@ -378,11 +384,12 @@ def is_chef(member, guild):
 
 
 def online_chefs(guild):
+    """Chef-role humans who are actually on duty. DND and invisible do not count."""
     role = chef_role(guild)
     if not role:
         return []
-    return [m for m in role.members if m.status in
-            (discord.Status.online, discord.Status.idle)]
+    return [m for m in role.members
+            if not m.bot and m.status in (discord.Status.online, discord.Status.idle)]
 
 
 def is_ticket(ctx):
@@ -728,6 +735,59 @@ async def personal_invite(guild, member):
         or guild.system_channel or guild.text_channels[0]
     return await ch.create_invite(max_age=0, max_uses=0, unique=True,
                                   reason=f"reward invite for {member}")
+
+
+# ---------------------------------------------------------------- chef watch
+async def set_no_chef_notice(guild, chan_key, chan_name, on):
+    ch = guild.get_channel(gkey(guild.id, chan_key) or 0) \
+        or discord.utils.get(guild.text_channels, name=chan_name)
+    if not ch:
+        return
+    key = f"{chan_key}_notice"
+    mid = gkey(guild.id, key)
+
+    if on:
+        e = base_embed("🚫 NO CHEF ON DUTY",
+                       NO_CHEF_TEXT + f"\n\n*checked <t:{int(discord.utils.utcnow().timestamp())}:R>*")
+        e.set_footer(text=f"{BRAND} • chef watch")
+        if mid:
+            try:
+                await ch.get_partial_message(int(mid)).edit(embed=e)
+                return
+            except (discord.NotFound, discord.HTTPException):
+                pass
+        try:
+            msg = await ch.send(embed=e, file=logo())
+        except discord.HTTPException:
+            return
+        gkey(guild.id, key, msg.id)
+    elif mid:
+        try:
+            await ch.get_partial_message(int(mid)).delete()
+        except (discord.NotFound, discord.HTTPException):
+            pass
+        gkey(guild.id, key, 0)
+
+
+async def evaluate_chefs(guild):
+    if not guild:
+        return
+    chefs = online_chefs(guild)
+    await refresh_boards(guild)
+    for chan_key, chan_name in WATCH_CHANNELS:
+        await set_no_chef_notice(guild, chan_key, chan_name, not chefs)
+    return len(chefs)
+
+
+async def chef_watch_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        for guild in bot.guilds:
+            try:
+                await evaluate_chefs(guild)
+            except Exception as exc:
+                print("chef watch failed", repr(exc))
+        await asyncio.sleep(CHEF_WATCH_SECONDS)
 
 
 # ---------------------------------------------------------------- api
@@ -1265,6 +1325,7 @@ class Munchies(commands.Bot):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.invites = {}
         self.api = None
+        self.chef_watch = None
 
     async def cache_invites(self, guild):
         try:
@@ -1287,6 +1348,8 @@ class Munchies(commands.Bot):
             self.add_command(command)
 
     async def close(self):
+        if self.chef_watch:
+            self.chef_watch.cancel()
         if self.api:
             await self.api.close()
         await super().close()
@@ -1306,6 +1369,10 @@ class Munchies(commands.Bot):
             await sync_panel(guild)
             await refresh_rewards(guild)
             await refresh_all_shops(guild)
+            await evaluate_chefs(guild)
+
+        if not self.chef_watch or self.chef_watch.done():
+            self.chef_watch = self.loop.create_task(chef_watch_loop())
 
 
 bot = Munchies()
@@ -1398,17 +1465,20 @@ async def remove_duplicate_replies(message):
 
 @bot.event
 async def on_presence_update(before, after):
+    if before.status == after.status:
+        return
     role = chef_role(after.guild)
-    if before.status != after.status and role in after.roles:
-        await refresh_boards(after.guild)
+    if role and role in after.roles:
+        await evaluate_chefs(after.guild)
 
 
 @bot.event
 async def on_member_update(before, after):
-    if [r.id for r in before.roles] != [r.id for r in after.roles]:
-        role = chef_role(after.guild)
-        if role and (role in before.roles or role in after.roles):
-            await refresh_boards(after.guild)
+    if [r.id for r in before.roles] == [r.id for r in after.roles]:
+        return
+    role = chef_role(after.guild)
+    if role and (role in before.roles or role in after.roles):
+        await evaluate_chefs(after.guild)
 
 
 @bot.event
@@ -1469,7 +1539,7 @@ async def on_member_remove(member):
 async def set_state(ctx, state):
     gkey(ctx.guild.id, "state", state)
     emoji, label = STATES[state][:2]
-    await refresh_boards(ctx.guild)
+    await evaluate_chefs(ctx.guild)
     await sync_panel(ctx.guild)
     await ctx.reply(f"{emoji} **{label}**", mention_author=False)
 
@@ -1510,11 +1580,22 @@ async def offline_cmd(ctx):
 @commands.guild_only()
 async def chefcheck(ctx):
     role = chef_role(ctx.guild)
+    chefs = online_chefs(ctx.guild)
     await ctx.reply(
         f"Chef role found: **{role.name if role else 'NO'}**\n"
         f"You have it: **{'yes' if role in ctx.author.roles else 'NO'}**\n"
-        f"Your status as the bot sees it: **{ctx.author.status}**", mention_author=False)
-    await refresh_boards(ctx.guild)
+        f"Your status as the bot sees it: **{ctx.author.status}**\n"
+        f"Chefs counted right now: **{len(chefs)}**", mention_author=False)
+    await evaluate_chefs(ctx.guild)
+
+
+@bot.command(name="chefwatch")
+@commands.guild_only()
+async def chefwatch(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    n = await evaluate_chefs(ctx.guild)
+    await ctx.reply(f"Chef watch ran. **{n}** chef(s) on duty.", mention_author=False)
 
 
 # ---------------------------------------------------------------- fake activity
@@ -2058,7 +2139,7 @@ async def setup(ctx):
             await ch.send(embed=base_embed(BRAND, body), file=logo())
 
     await ensure_panels(guild)
-    await refresh_boards(guild)
+    await evaluate_chefs(guild)
     await ctx.send(f"Done. Roles, channels, panels, status board and rewards are live. Panel: {made['order-here'].mention}",
                    delete_after=30)
 
