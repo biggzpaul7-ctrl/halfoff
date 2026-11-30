@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import pathlib
+import random
 
 import discord
 from discord import app_commands
@@ -19,11 +20,39 @@ CHEF_ROLE_ID = 1576838709783961621
 ADMIN_ROLE_ID = 1576840404513595534
 LOCKED_ROLE_ID = 1576838712271306863  # can't order while orders are not open
 
+FAKE_VOUCH_CHANNEL_ID = 1576838723352662158
+FAKE_ORDER_CHANNEL_ID = 1576859705794494464
+
 STATES = {
     "open": ("🟢", "ORDERS OPEN", "Orders open.", "Tap **Uber Eats** in {order}."),
     "closed": ("🔴", "ORDERS CLOSED", "Orders are closed.", "We'll be back — watch <#{ann}>."),
     "maintenance": ("🟠", "MAINTENANCE", "Orders paused for maintenance.", "Back shortly."),
 }
+
+FAKE_VOUCH_MESSAGES = [
+    "bro clucthed iangl hungry ashit",
+    "Best eats",
+    "best shop",
+    "took a minute but came thru with order",
+    "fast delivery",
+    "couple hiccups but they valid",
+    "legit",
+    "legit",
+    "legit took a minute doe",
+    "fast delivery",
+    "fasttt ashitt",
+    "best plug out",
+    "get ya 60% from em",
+]
+
+FAKE_VOUCH_DELAYS = [20, 5, 8, 13]  # minutes, then random 1-20 after that
+
+FAKE_SHOPS = [
+    "Domino's", "Jersey Mike's", "Papa John's", "Round Table Pizza", "Auntie Anne's",
+    "CAVA", "Carl's Jr.", "Insomnia Cookies", "Habit Burger", "Krak Boba", "BurgerFi",
+    "Jimmy John's", "Jamba", "Panda Express", "Marco's Pizza", "Steak 'n Shake",
+    "Smoothie King", "Yogurtland",
+]
 
 intents = discord.Intents.default()
 intents.members = True
@@ -109,7 +138,7 @@ def money(raw):
 
 
 def payout(total):
-    return max(10.0, round(total * 0.5, 2))
+    return max(10.0, round(total * 0.6, 2))
 
 
 def chef_role(guild):
@@ -190,9 +219,9 @@ def build_panel(guild):
     e = base_embed("ORDER HERE",
                    f"{emoji} **{label}**\n\n"
                    "Pick a restaurant, then choose **Direct Order** or **Uber Eats**.\n\n"
-                   "🍟 **50% OFF • DIRECT + UBER EATS**\n"
-                   "**Direct:** 50% off every order.\n"
-                   "**Uber Eats:** 50% off · $14.00 minimum.\n\n"
+                   "🍟 **65% OFF • DIRECT + UBER EATS**\n"
+                   "**Direct:** 65% off every order.\n"
+                   "**Uber Eats:** 65% off · $14.00 minimum.\n\n"
                    "**QUICK STEPS**\n"
                    "1. Pick a restaurant.\n"
                    "2. Choose **Direct Order** or **Uber Eats**, then fill in the form.\n"
@@ -205,10 +234,10 @@ def build_panel(guild):
 
 def build_pricing():
     e = base_embed("PRICING",
-                   "**50% OFF EVERYTHING**\n\n"
-                   "Every order is half price. No coupon, no minimum spend, no games.\n\n"
-                   "• Direct order — 50% off, minimum **$10.00**\n"
-                   "• Uber Eats — 50% off, minimum **$10.00**, $14.00 order minimum\n"
+                   "**65% OFF EVERYTHING**\n\n"
+                   "Every order is 65% off. No coupon, no minimum spend, no games.\n\n"
+                   "• Direct order — 65% off, minimum **$10.00**\n"
+                   "• Uber Eats — 65% off, minimum **$10.00**, $14.00 order minimum\n"
                    "• Anything under $20.00 is a flat **$10.00**\n\n"
                    "Use **Check Price** and the bot tells you exactly what you pay.")
     e.set_footer(text=f"{BRAND} • pricing")
@@ -228,7 +257,7 @@ def build_restaurants():
                    "• Five Guys\n• Raising Cane's — *pickup only*\n• Buffalo Wild Wings\n"
                    "• Zaxby's\n• Applebee's\n\n"
                    "⚠️ **50% CHANCE OF WORKING • 3**\n"
-                   "• IHOP\n• Tropical Smoothie Cafe\n• Wingstop — *50% off · pickup only*")
+                   "• IHOP\n• Tropical Smoothie Cafe\n• Wingstop — *65% off · pickup only*")
     e.set_footer(text=f"{BRAND} • restaurants")
     return e
 
@@ -289,7 +318,7 @@ class PriceModal(discord.ui.Modal, title=f"{BRAND} • Check Price"):
         e = base_embed("✅ CHECK PRICE")
         e.add_field(name="Checkout", value=f"${total:,.2f}", inline=True)
         e.add_field(name="You pay", value=f"**${payout(total):,.2f}**", inline=True)
-        e.add_field(name="Pricing", value="50% off every order. Minimum $10.00.", inline=False)
+        e.add_field(name="Pricing", value="65% off every order. Minimum $10.00.", inline=False)
         e.set_footer(text=BRAND.upper())
         await itx.response.send_message(embed=e, file=logo(), ephemeral=True)
 
@@ -415,7 +444,7 @@ class Munchies(commands.Bot):
 
     async def on_ready(self):
         await self.change_presence(activity=discord.Activity(
-            type=discord.ActivityType.watching, name="50% off every order"))
+            type=discord.ActivityType.watching, name="65% off every order"))
         print(f"Logged in as {self.user}")
         for guild in self.guilds:
             try:
@@ -581,6 +610,105 @@ async def chefcheck(ctx):
         f"You have it: **{'yes' if role in ctx.author.roles else 'NO'}**\n"
         f"Your status as the bot sees it: **{ctx.author.status}**", mention_author=False)
     await refresh_boards(ctx.guild)
+
+
+# ---------------------------------------------------------------- fake activity
+fake_tasks = {}
+
+
+def fake_stars():
+    return random.choices([5, 4, 3], weights=[6, 3, 1])[0]
+
+
+def build_fake_order():
+    shop = random.choice(FAKE_SHOPS)
+    subtotal = round(random.uniform(35, 75), 2)
+    charged = round(subtotal * 0.65, 2)
+    saved = round(subtotal - charged, 2)
+
+    e = discord.Embed(title="✅ Order Placed — munchies", color=COLOR)
+    e.add_field(name="Store", value=f"**{shop}**", inline=True)
+    e.add_field(name="Charged", value=f"**${charged:,.2f}**", inline=True)
+    e.add_field(name="Subtotal", value=f"${subtotal:,.2f}", inline=True)
+    e.add_field(name="Saved", value=f"**${saved:,.2f}**", inline=True)
+    e.add_field(name="Promo", value="🟢 65% off", inline=True)
+    e.add_field(name="Type", value="🚗 Delivery", inline=True)
+    e.set_footer(text="AutoMunch · munchies")
+    return e
+
+
+async def post_fake_vouch(ch):
+    humans = [m for m in ch.guild.members if not m.bot]
+    who = f"<@{random.choice(humans).id}>" if humans else "—"
+    rating = fake_stars()
+
+    e = discord.Embed(title=f"⭐ {BRAND.upper()} VOUCH", color=COLOR,
+                      description=random.choice(FAKE_VOUCH_MESSAGES))
+    e.set_thumbnail(url=f"attachment://{LOGO}")
+    e.add_field(name="Stars", value="⭐" * rating, inline=True)
+    e.add_field(name="Vouched by", value=who, inline=True)
+    e.add_field(name="Vouched at", value=f"<t:{int(discord.utils.utcnow().timestamp())}:f>", inline=False)
+    e.set_footer(text=f"⭐ {rating}/5 • Vouch #{next_vouch()}")
+    await ch.send(embed=e, file=logo())
+
+
+async def fake_vouch_loop(ch, count):
+    for i in range(count):
+        await post_fake_vouch(ch)
+        if i == count - 1:
+            break
+        if i < len(FAKE_VOUCH_DELAYS):
+            delay = FAKE_VOUCH_DELAYS[i]
+        else:
+            delay = max(random.randint(1, 20), random.randint(1, 20))
+        await asyncio.sleep(delay * 60)
+
+
+async def fake_order_loop(ch, count):
+    for i in range(count):
+        await ch.send(embed=build_fake_order())
+        if i < count - 1:
+            await asyncio.sleep(random.randint(5, 20) * 60)
+
+
+@bot.command(name="fakevouch")
+@commands.guild_only()
+async def fakevouch(ctx, vouches: int = 10, orders: int = 10):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    if fake_tasks.get(ctx.guild.id):
+        return await ctx.reply("Already running — `!fakestop` first.", mention_author=False)
+
+    vch = ctx.guild.get_channel(FAKE_VOUCH_CHANNEL_ID)
+    och = ctx.guild.get_channel(FAKE_ORDER_CHANNEL_ID)
+    if not vch or not och:
+        return await ctx.reply("One of the two target channels isn't reachable.", mention_author=False)
+
+    vouches = max(1, vouches)
+    orders = max(1, orders)
+    tasks = [bot.loop.create_task(fake_vouch_loop(vch, vouches)),
+             bot.loop.create_task(fake_order_loop(och, orders))]
+    fake_tasks[ctx.guild.id] = tasks
+
+    await ctx.reply(f"Started — **{vouches}** vouches in {vch.mention}, **{orders}** orders in {och.mention}.",
+                    mention_author=False)
+
+    async def wait():
+        await asyncio.gather(*tasks, return_exceptions=True)
+        fake_tasks.pop(ctx.guild.id, None)
+
+    bot.loop.create_task(wait())
+
+
+@bot.command(name="fakestop")
+@commands.guild_only()
+async def fakestop(ctx):
+    tasks = fake_tasks.pop(ctx.guild.id, None)
+    if not tasks:
+        return await ctx.reply("Nothing running.", mention_author=False)
+    for task in tasks:
+        task.cancel()
+    await ctx.reply("Stopped.", mention_author=False)
 
 
 # ---------------------------------------------------------------- ticket cmds
@@ -749,12 +877,12 @@ async def setup(ctx):
     gkey(guild.id, "state", state_of(guild))
 
     texts = {
-        "welcome": f"# Welcome to {BRAND}\n**50% off every order.** Pick a restaurant in <#{made['order-here'].id}> and a chef takes it from there.",
+        "welcome": f"# Welcome to {BRAND}\n**65% off every order.** Pick a restaurant in <#{made['order-here'].id}> and a chef takes it from there.",
         "rules": "**Rules**\n1. No chargebacks.\n2. One order per ticket.\n3. Always send a cart screenshot.\n4. Pay only the amount your chef quotes.\n5. Be patient — chefs are volunteers.",
         "how-to-order": f"**How to order**\n1. Open the panel in <#{made['order-here'].id}>.\n2. Tap **Restaurants** and pick one.\n3. Tap **Direct Order** or **Uber Eats** and fill the form.\n4. Drop your cart screenshot in the ticket.\n5. Pay your chef.",
-        "faq": "**FAQ**\n**Is it really 50% off?** Yes, every order, minimum $10.\n**How long?** Until a chef claims it.\n**Payment?** Zelle, Cash App or the method your chef lists.\n**Refunds?** Only if the order never lands.",
+        "faq": "**FAQ**\n**Is it really 65% off?** Yes, every order, minimum $10.\n**How long?** Until a chef claims it.\n**Payment?** Zelle, Cash App or the method your chef lists.\n**Refunds?** Only if the order never lands.",
         "support": f"Open a ticket here or ask in <#{made['general'].id}>.",
-        "announcements": f"**{BRAND} is live.** 50% off every order, every restaurant.",
+        "announcements": f"**{BRAND} is live.** 65% off every order, every restaurant.",
         "vouches": "⭐ **Post a vouch with `/vouch`** — +25 XP each. Drop a screenshot as proof.",
     }
     for name, body in texts.items():
