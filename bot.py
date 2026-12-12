@@ -38,6 +38,9 @@ AUTO_CATEGORY = "AUTOMATED SYSTEM"
 AUTO_LOG_CHANNEL = "checkout-logs"
 AUTO_PAY_CHANNEL = "payment-info"
 
+TEXT_CHANNELS = ("welcome", "rules", "how-to-order", "faq", "support",
+                 "announcements", "vouches", "order-here", "general")
+
 CHEF_WATCH_SECONDS = 300
 NO_CHEF_TEXT = "**currently no chef — you'll be informed when there's a chef**"
 WATCH_CHANNELS = (("status_channel", "status"),
@@ -348,6 +351,60 @@ def rebind(guild):
             gkey(guild.id, f"shop_{product}_channel", ch.id)
 
 
+def text_channels_of(guild):
+    made = {}
+    for name in TEXT_CHANNELS:
+        ch = discord.utils.get(guild.text_channels, name=name)
+        if ch:
+            made[name] = ch
+    return made
+
+
+async def seed_texts(guild, made, force=False):
+    """Post the starter copy into known channels. force=True wipes the bot's old copy first."""
+    order = made.get("order-here")
+    general = made.get("general")
+    order_ref = order.mention if order else "`#order-here`"
+    general_ref = general.mention if general else "`#general`"
+
+    texts = {
+        "welcome": (f"# Welcome to {BRAND}\n**65% off every order.** Pick a restaurant in {order_ref} "
+                    "and a chef takes it from there."),
+        "rules": ("**Rules**\n1. No chargebacks.\n2. One order per ticket.\n3. Always send a cart screenshot.\n"
+                  "4. Pay only the amount your chef quotes.\n5. Be patient — chefs are volunteers."),
+        "how-to-order": (f"**How to order**\n1. Open the panel in {order_ref}.\n2. Tap **Restaurants** and pick one.\n"
+                         "3. Tap **Direct Order** or **Uber Eats** and fill the form.\n"
+                         "4. Drop your cart screenshot in the ticket.\n5. Pay your chef."),
+        "faq": ("**FAQ**\n**Is it really 65% off?** Yes, every order, minimum $10.\n"
+                "**How long?** Until a chef claims it.\n"
+                "**Payment?** Zelle, Cash App or the method your chef lists.\n"
+                "**Refunds?** Only if the order never lands."),
+        "support": f"Open a ticket here or ask in {general_ref}.",
+        "announcements": f"**{BRAND} is live.** 65% off every order, every restaurant.",
+        "vouches": "⭐ **Post a vouch with `/vouch`** — +25 XP each. Drop a screenshot as proof.",
+    }
+
+    for name, body in texts.items():
+        ch = made.get(name)
+        if not ch:
+            continue
+        try:
+            if force:
+                async for m in ch.history(limit=50):
+                    if m.author.id == guild.me.id:
+                        try:
+                            await m.delete()
+                        except discord.HTTPException:
+                            pass
+                        await asyncio.sleep(0.2)
+            elif [m async for m in ch.history(limit=1)]:
+                continue
+            await ch.send(embed=base_embed(BRAND, body), file=logo())
+            await asyncio.sleep(0.3)
+        except discord.HTTPException as exc:
+            print("text seed failed", name, repr(exc))
+
+
 async def restore_template(guild, payload, notify):
     everyone = guild.default_role
     role_map = {}
@@ -412,6 +469,7 @@ async def restore_template(guild, payload, notify):
         cat_map[cdata["id"]] = cat
         await asyncio.sleep(0.3)
 
+    made = {}
     for cdata in sorted(payload.get("channels", []), key=lambda c: c.get("position", 0)):
         cat = cat_map.get(cdata.get("category_id"))
         over = ow_for(cdata.get("overwrites"))
@@ -419,29 +477,34 @@ async def restore_template(guild, payload, notify):
         name = cdata["name"]
         try:
             if kind == "voice":
-                await guild.create_voice_channel(
+                ch = await guild.create_voice_channel(
                     name, category=cat, overwrites=over,
                     bitrate=min(cdata.get("bitrate") or 64000, 96000),
                     user_limit=cdata.get("user_limit") or 0, reason="template restore")
             elif kind == "stage_voice":
-                await guild.create_stage_channel(name, category=cat, overwrites=over,
-                                                 reason="template restore")
+                ch = await guild.create_stage_channel(name, category=cat, overwrites=over,
+                                                      reason="template restore")
             elif kind == "forum":
-                await guild.create_forum_channel(name, category=cat, overwrites=over,
-                                                 topic=cdata.get("topic"), reason="template restore")
+                ch = await guild.create_forum_channel(name, category=cat, overwrites=over,
+                                                      topic=cdata.get("topic"), reason="template restore")
             elif kind == "news":
-                await guild.create_text_channel(name, category=cat, overwrites=over, news=True,
-                                                topic=cdata.get("topic"), reason="template restore")
+                ch = await guild.create_text_channel(name, category=cat, overwrites=over, news=True,
+                                                     topic=cdata.get("topic"), reason="template restore")
             else:
-                await guild.create_text_channel(
+                ch = await guild.create_text_channel(
                     name, category=cat, overwrites=over, topic=cdata.get("topic"),
                     slowmode_delay=cdata.get("slowmode") or 0,
                     nsfw=cdata.get("nsfw", False), reason="template restore")
         except discord.HTTPException as exc:
             print("restore channel failed", name, repr(exc))
+            continue
+        made[name] = ch
         await asyncio.sleep(0.35)
 
     rebind(guild)
+
+    # Fill in the standard copy, then rebuild every board/panel.
+    await seed_texts(guild, made)
     try:
         await ensure_panels(guild)
         await evaluate_chefs(guild)
@@ -2127,6 +2190,42 @@ async def deltemplate(ctx, *, name: str):
     await ctx.reply(f"Deleted template **{name}**.", mention_author=False)
 
 
+@bot.command(name="seedtexts")
+@commands.guild_only()
+async def seedtexts(ctx, force: str = None):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    made = text_channels_of(ctx.guild)
+    if not made:
+        return await ctx.reply("None of the standard channels exist — run `!setup` first.",
+                               mention_author=False)
+
+    hard = (force or "").lower() in ("force", "over", "yes")
+    await ctx.reply(f"Posting copy into **{len(made)}** channel(s){' (overwriting)' if hard else ''}…",
+                    mention_author=False)
+    await seed_texts(ctx.guild, made, force=hard)
+    await ctx.reply("Done. Use `!seedtexts force` if any channel was skipped.", mention_author=False)
+
+
+@bot.command(name="reseed")
+@commands.guild_only()
+async def reseed(ctx):
+    """Force-repost every starter message and every panel."""
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    made = text_channels_of(ctx.guild)
+    if not made:
+        return await ctx.reply("None of the standard channels exist — run `!setup` first.",
+                               mention_author=False)
+
+    await ctx.reply("Reposting all bot messages and panels…", mention_author=False)
+    await seed_texts(ctx.guild, made, force=True)
+    await ensure_panels(ctx.guild)
+    await ctx.reply("Done. Messages and panels reposted.", mention_author=False)
+
+
 # ---------------------------------------------------------------- auto cmds
 @bot.command(name="autosetup")
 @commands.guild_only()
@@ -2473,20 +2572,7 @@ async def build_default(guild, ctx):
     gkey(guild.id, "chef_role", chefs.id)
     gkey(guild.id, "state", state_of(guild))
 
-    texts = {
-        "welcome": f"# Welcome to {BRAND}\n**65% off every order.** Pick a restaurant in <#{made['order-here'].id}> and a chef takes it from there.",
-        "rules": "**Rules**\n1. No chargebacks.\n2. One order per ticket.\n3. Always send a cart screenshot.\n4. Pay only the amount your chef quotes.\n5. Be patient — chefs are volunteers.",
-        "how-to-order": f"**How to order**\n1. Open the panel in <#{made['order-here'].id}>.\n2. Tap **Restaurants** and pick one.\n3. Tap **Direct Order** or **Uber Eats** and fill the form.\n4. Drop your cart screenshot in the ticket.\n5. Pay your chef.",
-        "faq": "**FAQ**\n**Is it really 65% off?** Yes, every order, minimum $10.\n**How long?** Until a chef claims it.\n**Payment?** Zelle, Cash App or the method your chef lists.\n**Refunds?** Only if the order never lands.",
-        "support": f"Open a ticket here or ask in <#{made['general'].id}>.",
-        "announcements": f"**{BRAND} is live.** 65% off every order, every restaurant.",
-        "vouches": "⭐ **Post a vouch with `/vouch`** — +25 XP each. Drop a screenshot as proof.",
-    }
-    for name, body in texts.items():
-        ch = made.get(name)
-        if ch and not [m async for m in ch.history(limit=1)]:
-            await ch.send(embed=base_embed(BRAND, body), file=logo())
-
+    await seed_texts(guild, made)
     await ensure_panels(guild)
     await evaluate_chefs(guild)
     await ctx.send(f"Done. Roles, channels, panels, status board and rewards are live. Panel: {made['order-here'].mention}",
