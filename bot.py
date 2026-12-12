@@ -3,7 +3,6 @@ import json
 import os
 import pathlib
 import random
-import time
 
 import aiohttp
 import discord
@@ -174,11 +173,6 @@ def gkey(gid, key, value=None):
     return value
 
 
-def role_id(guild, key, fallback):
-    rid = gkey(guild.id, key)
-    return int(rid) if rid else fallback
-
-
 def ticket_get(cid):
     return load_data().get("tickets", {}).get(str(cid))
 
@@ -248,206 +242,6 @@ def inviter_of(gid, member_id):
         if str(member_id) in info.get("invited", []):
             return int(uid)
     return None
-
-
-# ---------------------------------------------------------------- templates
-def templates_all():
-    return load_data().get("templates", {})
-
-
-def template_get(name):
-    return templates_all().get(name)
-
-
-def template_save(name, payload):
-    d = load_data()
-    payload["name"] = name
-    payload["saved"] = int(time.time())
-    d.setdefault("templates", {})[name] = payload
-    save_data(d)
-
-
-def template_del(name):
-    d = load_data()
-    d.get("templates", {}).pop(name, None)
-    save_data(d)
-
-
-def ser_overwrites(channel):
-    out = {}
-    for target, ow in channel.overwrites.items():
-        if isinstance(target, discord.Role):
-            key = "everyone" if target.is_default() else f"role:{target.id}"
-        elif isinstance(target, discord.Member):
-            key = f"member:{target.id}"
-        else:
-            continue
-        allow, deny = ow.pair()
-        out[key] = {"allow": allow.value, "deny": deny.value}
-    return out
-
-
-def snapshot(guild):
-    roles = []
-    for r in guild.roles:
-        if r.is_default() or r.managed:
-            continue
-        roles.append({
-            "id": r.id,
-            "name": r.name,
-            "color": r.colour.value,
-            "hoist": r.hoist,
-            "mentionable": r.mentionable,
-            "position": r.position,
-            "permissions": r.permissions.value,
-        })
-
-    cats, chans = [], []
-    for c in guild.channels:
-        if c.type is discord.ChannelType.category:
-            cats.append({"id": c.id, "name": c.name, "position": c.position,
-                         "overwrites": ser_overwrites(c)})
-            continue
-        chans.append({
-            "id": c.id,
-            "name": c.name,
-            "type": str(c.type),
-            "category_id": c.category.id if c.category else None,
-            "topic": getattr(c, "topic", None),
-            "nsfw": getattr(c, "nsfw", False),
-            "slowmode": getattr(c, "slowmode_delay", 0),
-            "bitrate": getattr(c, "bitrate", None),
-            "user_limit": getattr(c, "user_limit", None),
-            "position": c.position,
-            "overwrites": ser_overwrites(c),
-        })
-
-    return {
-        "roles": roles,
-        "categories": cats,
-        "channels": chans,
-        "special": {
-            "chef_role": role_id(guild, "chef_role", CHEF_ROLE_ID),
-            "admin_role": role_id(guild, "admin_role", ADMIN_ROLE_ID),
-            "locked_role": role_id(guild, "locked_role", LOCKED_ROLE_ID),
-        },
-    }
-
-
-def rebind(guild):
-    for key, name in (("order_channel", "order-here"), ("status_channel", "status"),
-                      ("chefs_channel", "chefs-on-duty"), ("announce_channel", "announcements"),
-                      ("rewards_channel", "rewards"), ("invites_channel", "invites"),
-                      ("auto_log_channel", AUTO_LOG_CHANNEL), ("auto_pay_channel", AUTO_PAY_CHANNEL)):
-        ch = discord.utils.get(guild.text_channels, name=name)
-        if ch:
-            gkey(guild.id, key, ch.id)
-    for product, cfg in PRODUCTS.items():
-        ch = discord.utils.get(guild.text_channels, name=cfg["channel"])
-        if ch:
-            gkey(guild.id, f"shop_{product}_channel", ch.id)
-
-
-async def restore_template(guild, payload, notify):
-    everyone = guild.default_role
-    role_map = {}
-
-    for rdata in sorted(payload.get("roles", []), key=lambda r: r.get("position", 0)):
-        role = discord.utils.get(guild.roles, name=rdata["name"])
-        if role is None:
-            try:
-                role = await guild.create_role(
-                    name=rdata["name"],
-                    colour=discord.Color(rdata.get("color", 0)),
-                    hoist=rdata.get("hoist", False),
-                    mentionable=rdata.get("mentionable", False),
-                    permissions=discord.Permissions(rdata.get("permissions", 0)),
-                    reason="template restore")
-            except discord.HTTPException as exc:
-                print("restore role failed", rdata["name"], repr(exc))
-                continue
-        role_map[rdata["id"]] = role
-        await asyncio.sleep(0.2)
-
-    try:
-        await guild.edit_role_positions(
-            {role_map[d["id"]]: d.get("position", 0) for d in payload.get("roles", []) if d["id"] in role_map})
-    except discord.HTTPException:
-        pass
-
-    for key, old in (payload.get("special") or {}).items():
-        new = role_map.get(old)
-        if new:
-            gkey(guild.id, key, new.id)
-
-    def ow_for(data):
-        out = {}
-        for key, perms in (data or {}).items():
-            pair = discord.PermissionOverwrite.from_pair(
-                discord.Permissions(perms.get("allow", 0)),
-                discord.Permissions(perms.get("deny", 0)))
-            if key == "everyone":
-                out[everyone] = pair
-            elif key.startswith("role:"):
-                r = role_map.get(int(key.split(":")[1]))
-                if r:
-                    out[r] = pair
-            elif key.startswith("member:"):
-                m = guild.get_member(int(key.split(":")[1]))
-                if m:
-                    out[m] = pair
-        return out
-
-    cat_map = {}
-    for cdata in sorted(payload.get("categories", []), key=lambda c: c.get("position", 0)):
-        cat = discord.utils.get(guild.categories, name=cdata["name"])
-        if cat is None:
-            try:
-                cat = await guild.create_category(cdata["name"],
-                                                  overwrites=ow_for(cdata.get("overwrites")),
-                                                  reason="template restore")
-            except discord.HTTPException as exc:
-                print("restore category failed", cdata["name"], repr(exc))
-                continue
-        cat_map[cdata["id"]] = cat
-        await asyncio.sleep(0.3)
-
-    for cdata in sorted(payload.get("channels", []), key=lambda c: c.get("position", 0)):
-        cat = cat_map.get(cdata.get("category_id"))
-        over = ow_for(cdata.get("overwrites"))
-        kind = cdata.get("type", "text")
-        name = cdata["name"]
-        try:
-            if kind == "voice":
-                await guild.create_voice_channel(
-                    name, category=cat, overwrites=over,
-                    bitrate=min(cdata.get("bitrate") or 64000, 96000),
-                    user_limit=cdata.get("user_limit") or 0, reason="template restore")
-            elif kind == "stage_voice":
-                await guild.create_stage_channel(name, category=cat, overwrites=over,
-                                                 reason="template restore")
-            elif kind == "forum":
-                await guild.create_forum_channel(name, category=cat, overwrites=over,
-                                                 topic=cdata.get("topic"), reason="template restore")
-            elif kind == "news":
-                await guild.create_text_channel(name, category=cat, overwrites=over, news=True,
-                                                topic=cdata.get("topic"), reason="template restore")
-            else:
-                await guild.create_text_channel(
-                    name, category=cat, overwrites=over, topic=cdata.get("topic"),
-                    slowmode_delay=cdata.get("slowmode") or 0,
-                    nsfw=cdata.get("nsfw", False), reason="template restore")
-        except discord.HTTPException as exc:
-            print("restore channel failed", name, repr(exc))
-        await asyncio.sleep(0.35)
-
-    rebind(guild)
-    try:
-        await ensure_panels(guild)
-        await evaluate_chefs(guild)
-    except Exception as exc:
-        print("post-restore refresh failed", repr(exc))
-    await notify()
 
 
 # ---------------------------------------------------------------- stock
@@ -581,20 +375,7 @@ def payout(total):
 
 
 def chef_role(guild):
-    return guild.get_role(role_id(guild, "chef_role", CHEF_ROLE_ID))
-
-
-def admin_role_id(guild):
-    return role_id(guild, "admin_role", ADMIN_ROLE_ID)
-
-
-def locked_role_id(guild):
-    return role_id(guild, "locked_role", LOCKED_ROLE_ID)
-
-
-def is_admin(member, guild):
-    return (member.guild_permissions.administrator
-            or any(r.id == admin_role_id(guild) for r in member.roles))
+    return guild.get_role(CHEF_ROLE_ID)
 
 
 def is_chef(member, guild):
@@ -623,10 +404,7 @@ def base_embed(title, desc=""):
 
 
 def is_locked(member, guild):
-    if state_of(guild) == "open":
-        return False
-    rid = locked_role_id(guild)
-    return any(r.id == rid for r in member.roles)
+    return state_of(guild) != "open" and any(r.id == LOCKED_ROLE_ID for r in member.roles)
 
 
 async def block_if_locked(itx):
@@ -1766,23 +1544,13 @@ async def set_state(ctx, state):
     await ctx.reply(f"{emoji} **{label}**", mention_author=False)
 
 
-@bot.command(name="openshop", aliases=["open"])
-async def openshop(ctx):
+@bot.command()
+async def open(ctx):
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
     if is_ticket(ctx):
-        return await ctx.reply("You're in a ticket — use `!claim`, `!inroute`, `!refund` or `!close`.",
-                               mention_author=False)
+        return await ctx.reply("You're in a ticket — use `!claim`, `!done`, `!refund` or `!close`.", mention_author=False)
     await set_state(ctx, "open")
-
-
-@bot.command(name="closeshop")
-async def closeshop(ctx):
-    if not is_chef(ctx.author, ctx.guild):
-        return await ctx.reply("Chefs only.", mention_author=False)
-    if is_ticket(ctx):
-        return await ctx.reply("You're in a ticket — use `!close` to close the ticket.", mention_author=False)
-    await set_state(ctx, "closed")
 
 
 @bot.command()
@@ -1937,13 +1705,6 @@ def ticket_guard(ctx):
     return None
 
 
-async def rename_ticket(ctx, suffix):
-    info = ticket_get(ctx.channel.id) or {}
-    owner = ctx.guild.get_member(info.get("owner")) if info.get("owner") else None
-    base = owner.name if owner else "order"
-    await ctx.channel.edit(name=f"{base}-{suffix}"[:95])
-
-
 @bot.command()
 async def claim(ctx):
     if not is_ticket(ctx):
@@ -1969,14 +1730,15 @@ async def claim(ctx):
     await ctx.reply(f"**{ctx.author.display_name}** has claimed the ticket!", mention_author=False)
 
 
-@bot.command(name="inroute", aliases=["done"])
-async def inroute(ctx):
+@bot.command()
+async def done(ctx):
     problem = ticket_guard(ctx)
     if problem:
         return await ctx.reply(problem, mention_author=False)
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
-    await rename_ticket(ctx, "inroute")
+    owner = ctx.guild.get_member(ticket_get(ctx.channel.id)["owner"])
+    await ctx.channel.edit(name=f"{owner.name if owner else 'order'}-inroute"[:95])
     await ctx.reply("✅ Marked **in route**.", mention_author=False)
 
 
@@ -1987,7 +1749,8 @@ async def refund(ctx):
         return await ctx.reply(problem, mention_author=False)
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
-    await rename_ticket(ctx, "refund awaiting")
+    owner = ctx.guild.get_member(ticket_get(ctx.channel.id)["owner"])
+    await ctx.channel.edit(name=f"{owner.name if owner else 'order'}-refund awaiting"[:95])
     await ctx.reply("↩️ Marked **refund awaiting**.", mention_author=False)
 
 
@@ -1996,7 +1759,7 @@ async def close_cmd(ctx):
     if not is_ticket(ctx):
         if not is_chef(ctx.author, ctx.guild):
             return await ctx.reply("Chefs only.", mention_author=False)
-        return await ctx.reply("Not a ticket — use `!closeshop` to close the shop.", mention_author=False)
+        return await set_state(ctx, "closed")
 
     problem = ticket_guard(ctx)
     if problem:
@@ -2009,130 +1772,13 @@ async def close_cmd(ctx):
     await ctx.channel.delete()
 
 
-# ---------------------------------------------------------------- templates cmds
-@bot.command(name="saveall")
-@commands.guild_only()
-async def saveall(ctx):
-    guild = ctx.guild
-    if not is_admin(ctx.author, guild):
-        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
-
-    await ctx.reply("What would you like to name this template?", mention_author=False)
-
-    def check(m):
-        return m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
-
-    try:
-        msg = await bot.wait_for("message", check=check, timeout=90)
-    except asyncio.TimeoutError:
-        return await ctx.reply("Timed out — run `!saveall` again.", mention_author=False)
-
-    name = msg.content.strip()[:40]
-    if not name:
-        return await ctx.reply("Empty name — cancelled.", mention_author=False)
-
-    payload = snapshot(guild)
-    template_save(name, payload)
-
-    await ctx.reply(
-        f"successfully saved as **{name}**\n"
-        f"`{len(payload['roles'])}` roles · `{len(payload['categories'])}` categories · "
-        f"`{len(payload['channels'])}` channels.", mention_author=False)
-
-
-@bot.command(name="deleteall")
-@commands.guild_only()
-async def deleteall(ctx):
-    guild = ctx.guild
-    if not is_admin(ctx.author, guild):
-        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
-    if not guild.me.guild_permissions.manage_channels:
-        return await ctx.reply("I need **Manage Channels**.", mention_author=False)
-
-    roles = [r for r in guild.roles if not r.is_default() and not r.managed]
-    await ctx.reply(
-        f"⚠️ This deletes **{len(guild.channels)}** channels and **{len(roles)}** roles.\n"
-        "Type `yes` within 30 seconds to confirm.", mention_author=False)
-
-    def check(m):
-        return (m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
-                and m.content.strip().lower() == "yes")
-
-    try:
-        await bot.wait_for("message", check=check, timeout=30)
-    except asyncio.TimeoutError:
-        return await ctx.reply("Cancelled.", mention_author=False)
-
-    author = ctx.author
-    await ctx.reply("Deleting everything…", mention_author=False)
-    await asyncio.sleep(2)
-
-    channels = sorted(guild.channels,
-                      key=lambda c: 0 if c.type is not discord.ChannelType.category else 1)
-    removed = 0
-    for ch in channels:
-        try:
-            await ch.delete(reason="deleteall")
-            removed += 1
-        except discord.HTTPException:
-            pass
-        await asyncio.sleep(0.3)
-
-    rremoved = 0
-    for role in list(guild.roles):
-        if role.is_default() or role.managed:
-            continue
-        try:
-            await role.delete(reason="deleteall")
-            rremoved += 1
-        except discord.HTTPException:
-            pass
-        await asyncio.sleep(0.3)
-
-    try:
-        await author.send(f"Deleted **{removed}** channels and **{rremoved}** roles.\n"
-                          f"Run `!setup` to load a template back in.")
-    except discord.Forbidden:
-        pass
-
-
-@bot.command(name="templates")
-@commands.guild_only()
-async def templates_cmd(ctx):
-    if not is_admin(ctx.author, ctx.guild):
-        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
-    tpls = templates_all()
-    if not tpls:
-        return await ctx.reply("No templates saved. Run `!saveall` first.", mention_author=False)
-
-    e = base_embed("📦 SAVED TEMPLATES", "Restore one with `!setup <name>`.")
-    for name, data in sorted(tpls.items(), key=lambda kv: -kv[1].get("saved", 0)):
-        e.add_field(
-            name=name,
-            value=f"<t:{data.get('saved', 0)}:R> · `{len(data.get('roles', []))}` roles · "
-                  f"`{len(data.get('channels', []))}` channels",
-            inline=False)
-    e.set_footer(text=f"{BRAND} • templates")
-    await ctx.reply(embed=e, file=logo(), mention_author=False)
-
-
-@bot.command(name="deltemplate")
-@commands.guild_only()
-async def deltemplate(ctx, *, name: str):
-    if not is_admin(ctx.author, ctx.guild):
-        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
-    if not template_get(name):
-        return await ctx.reply(f"No template called **{name}**.", mention_author=False)
-    template_del(name)
-    await ctx.reply(f"Deleted template **{name}**.", mention_author=False)
-
-
 # ---------------------------------------------------------------- auto cmds
 @bot.command(name="autosetup")
 @commands.guild_only()
 async def autosetup(ctx):
     guild = ctx.guild
-    if not is_admin(ctx.author, guild):
+    if not any(r.id == ADMIN_ROLE_ID for r in ctx.author.roles) \
+            and not ctx.author.guild_permissions.administrator:
         return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
 
     await ctx.reply("Building **AUTOMATED SYSTEM**…", mention_author=False)
@@ -2179,7 +1825,6 @@ async def autosetup(ctx):
                                               reason="auto system")
     else:
         await pay.edit(overwrites=merge(ro), reason="auto system")
-    gkey(guild.id, "auto_pay_channel", pay.id)
 
     log = discord.utils.find(lambda c: c.name == AUTO_LOG_CHANNEL and c.category == cat, guild.text_channels)
     if not log:
@@ -2338,7 +1983,8 @@ async def myinvite(ctx):
 @commands.guild_only()
 async def rewardsetup(ctx):
     guild = ctx.guild
-    if not is_admin(ctx.author, guild):
+    if not any(r.id == ADMIN_ROLE_ID for r in ctx.author.roles) \
+            and not ctx.author.guild_permissions.administrator:
         return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
 
     me = guild.me
@@ -2411,11 +2057,17 @@ async def xp_cmd(itx: discord.Interaction, member: discord.Member = None):
 
 
 # ---------------------------------------------------------------- setup
-async def build_default(guild, ctx):
+@bot.command()
+async def setup(ctx):
+    if not ctx.guild:
+        return await ctx.reply("Run this in a server.", mention_author=False)
+    if not any(role.id == ADMIN_ROLE_ID for role in ctx.author.roles) and not ctx.author.guild_permissions.administrator:
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    guild = ctx.guild
     chefs = chef_role(guild)
     if not chefs:
-        await ctx.reply("Chef role not found. Check CHEF_ROLE_ID.", mention_author=False)
-        return
+        return await ctx.reply("Chef role not found. Check CHEF_ROLE_ID.", mention_author=False)
+    await ctx.reply("Building **Munchies**…", mention_author=False)
 
     role_specs = [("Loyal Customer", 0xE8B33A), ("Buyers", 0x3BA55D), ("foodplug", 0x5865F2)]
     for name, colour in role_specs:
@@ -2470,7 +2122,6 @@ async def build_default(guild, ctx):
     gkey(guild.id, "status_channel", made["status"].id)
     gkey(guild.id, "chefs_channel", made["chefs-on-duty"].id)
     gkey(guild.id, "announce_channel", made["announcements"].id)
-    gkey(guild.id, "chef_role", chefs.id)
     gkey(guild.id, "state", state_of(guild))
 
     texts = {
@@ -2491,70 +2142,6 @@ async def build_default(guild, ctx):
     await evaluate_chefs(guild)
     await ctx.send(f"Done. Roles, channels, panels, status board and rewards are live. Panel: {made['order-here'].mention}",
                    delete_after=30)
-
-
-@bot.command()
-@commands.guild_only()
-async def setup(ctx, *, name: str = None):
-    guild = ctx.guild
-    if not is_admin(ctx.author, guild):
-        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
-
-    me = guild.me
-    if not me.guild_permissions.manage_channels or not me.guild_permissions.manage_roles:
-        return await ctx.reply("I need **Manage Channels** and **Manage Roles**.", mention_author=False)
-
-    tpls = templates_all()
-
-    async def do_restore(chosen):
-        await ctx.reply(f"Restoring **{chosen}**…", mention_author=False)
-        await asyncio.sleep(1)
-
-        async def notify():
-            try:
-                await ctx.author.send(f"Template **{chosen}** restored in **{guild.name}**.")
-            except discord.Forbidden:
-                pass
-
-        await restore_template(guild, tpls[chosen], notify)
-
-    if name:
-        if name not in tpls:
-            listing = "\n".join(f"• **{n}**" for n in tpls) or "*none saved*"
-            return await ctx.reply(f"No template called **{name}**.\n\n{listing}", mention_author=False)
-        return await do_restore(name)
-
-    if not tpls:
-        await ctx.reply("No templates saved — building the default layout instead.", mention_author=False)
-        return await build_default(guild, ctx)
-
-    e = base_embed("📦 PICK A TEMPLATE",
-                   "Type the **exact name** of a template below within 90 seconds.\n"
-                   "Type `default` to build the stock layout instead.")
-    for tpl_name, data in sorted(tpls.items(), key=lambda kv: -kv[1].get("saved", 0)):
-        e.add_field(
-            name=tpl_name,
-            value=f"<t:{data.get('saved', 0)}:R> · `{len(data.get('roles', []))}` roles · "
-                  f"`{len(data.get('channels', []))}` channels",
-            inline=False)
-    e.set_footer(text=f"{BRAND} • setup")
-    await ctx.reply(embed=e, file=logo(), mention_author=False)
-
-    def check(m):
-        return m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
-
-    try:
-        msg = await bot.wait_for("message", check=check, timeout=90)
-    except asyncio.TimeoutError:
-        return await ctx.reply("Timed out — run `!setup` again.", mention_author=False)
-
-    picked = msg.content.strip()
-    if picked.lower() == "default":
-        return await build_default(guild, ctx)
-    if picked not in tpls:
-        listing = "\n".join(f"• **{n}**" for n in tpls)
-        return await ctx.reply(f"No template called **{picked}**.\n\n{listing}", mention_author=False)
-    await do_restore(picked)
 
 
 @bot.command()
