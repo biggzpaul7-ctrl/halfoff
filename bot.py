@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -25,9 +26,15 @@ BRAND = "Munchies"
 COLOR = 0xB71C1C
 LOGO = "munchies.png"
 DATA = pathlib.Path("data.json")
-CHEF_ROLE_ID = 1576838709783961621
+
+CHEF_ROLE_ID = 1581665441439547422
+BUYERS_ROLE_ID = 1581665439602311188
+ORDERED_ROLE_ID = 1581665437148647494
 ADMIN_ROLE_ID = 1576840404513595534
 LOCKED_ROLE_ID = 1576838712271306863
+
+WELCOME_CHANNEL_ID = 1581665451224600686
+VOUCH_CHANNEL_ID = 0
 
 FAKE_VOUCH_CHANNEL_ID = 1576838723352662158
 FAKE_ORDER_CHANNEL_ID = 1576859705794494464
@@ -52,6 +59,8 @@ WATCH_CHANNELS = (("status_channel", "status"),
                   ("order_channel", "order-here"),
                   ("chefs_channel", "chefs-on-duty"))
 
+THANKS_TEXT = ("Thank you for ordering with us and rate our service in an channel name vouches")
+
 MILESTONES = [
     (10, "10% extra off every order", "10% EXTRA OFF"),
     (20, "1x free order", "1x FREE ORDER"),
@@ -60,10 +69,8 @@ MILESTONES = [
     (80, "5x free order + $25 + mystery prize", "5x FREE + $25 + MYSTERY"),
 ]
 
-# ---------------------------------------------------------------- layout spec
 SETUP_ROLES = [
     ("Loyal Customer", 0xE8B33A, True, True),
-    ("Buyers", 0x3BA55D, True, True),
     ("foodplug", 0x5865F2, True, True),
 ]
 
@@ -75,11 +82,14 @@ SETUP_LAYOUT = [
     ("TICKETS", "hidden", []),
 ]
 
+CHEF_PERMS = discord.Permissions(
+    send_messages=True, attach_files=True, read_message_history=True, manage_messages=True,
+    manage_threads=True, add_reactions=True, use_external_emojis=True)
+
 CORE_ROLES = (
-    ("chef_role", "Chef", 0xB71C1C, discord.Permissions(
-        send_messages=True, attach_files=True, read_message_history=True, manage_messages=True,
-        manage_threads=True, add_reactions=True, use_external_emojis=True)),
-    ("admin_role", "Admin", 0x5865F2, discord.Permissions(administrator=True)),
+    ("chef_role", "Chef", 0xB71C1C, CHEF_PERMS),
+    ("buyers_role", "buyers", 0x3BA55D, discord.Permissions.none()),
+    ("ordered_role", "Ordered", 0xE8B33A, discord.Permissions.none()),
     ("locked_role", "Locked", 0x808080, discord.Permissions.none()),
 )
 
@@ -163,7 +173,7 @@ FAKE_VOUCH_MESSAGES = [
     "fast delivery",
     "fasttt ashitt",
     "best plug out",
-    "get ya 60% from em",
+    "get ya 50% from em",
 ]
 
 FAKE_VOUCH_DELAYS = [20, 5, 8, 13]
@@ -369,6 +379,8 @@ def snapshot(guild):
         "channels": chans,
         "special": {
             "chef_role": role_id(guild, "chef_role", CHEF_ROLE_ID),
+            "buyers_role": role_id(guild, "buyers_role", BUYERS_ROLE_ID),
+            "ordered_role": role_id(guild, "ordered_role", ORDERED_ROLE_ID),
             "admin_role": role_id(guild, "admin_role", ADMIN_ROLE_ID),
             "locked_role": role_id(guild, "locked_role", LOCKED_ROLE_ID),
         },
@@ -402,24 +414,26 @@ async def seed_texts(guild, made, force=False):
     """Post the starter copy into known channels. force=True wipes the bot's old copy first."""
     order = made.get("order-here")
     general = made.get("general")
+    vouches = made.get("vouches")
     order_ref = order.mention if order else "`#order-here`"
     general_ref = general.mention if general else "`#general`"
+    vouch_ref = vouches.mention if vouches else "`#vouches`"
 
     texts = {
-        "welcome": (f"# Welcome to {BRAND}\n**65% off every order.** Pick a restaurant in {order_ref} "
+        "welcome": (f"# Welcome to {BRAND}\n**50% off every order.** Pick a restaurant in {order_ref} "
                     "and a chef takes it from there."),
         "rules": ("**Rules**\n1. No chargebacks.\n2. One order per ticket.\n3. Always send a cart screenshot.\n"
                   "4. Pay only the amount your chef quotes.\n5. Be patient — chefs are volunteers."),
         "how-to-order": (f"**How to order**\n1. Open the panel in {order_ref}.\n2. Tap **Restaurants** and pick one.\n"
                          "3. Tap **Direct Order** or **Uber Eats** and fill the form.\n"
                          "4. Drop your cart screenshot in the ticket.\n5. Pay your chef."),
-        "faq": ("**FAQ**\n**Is it really 65% off?** Yes, every order, minimum $10.\n"
+        "faq": ("**FAQ**\n**Is it really 50% off?** Yes, every order, minimum $10.\n"
                 "**How long?** Until a chef claims it.\n"
                 "**Payment?** Zelle, Cash App or the method your chef lists.\n"
                 "**Refunds?** Only if the order never lands."),
         "support": f"Open a ticket here or ask in {general_ref}.",
-        "announcements": f"**{BRAND} is live.** 65% off every order, every restaurant.",
-        "vouches": "⭐ **Post a vouch with `/vouch`** — +25 XP each. Drop a screenshot as proof.",
+        "announcements": f"**{BRAND} is live.** 50% off every order, every restaurant.",
+        "vouches": f"⭐ **Post a vouch here** with a screenshot — +25 XP each. Rate us in {vouch_ref}.",
     }
 
     for name, body in texts.items():
@@ -552,7 +566,6 @@ async def restore_template(guild, payload, notify):
 
 # ---------------------------------------------------------------- audit rebuild
 def _field(entry, name, default=None):
-    """Read a deleted object's attribute from the audit entry, tolerating either side."""
     val = getattr(entry.target, name, None)
     if val is None:
         try:
@@ -600,7 +613,6 @@ async def scan_audit(guild, action, cutoff, actor_id):
 
 
 async def audit_rebuild(guild, progress):
-    """Rebuild channels and roles the bot deleted, from the audit log. Never duplicates."""
     cutoff = discord.utils.utcnow() - datetime.timedelta(hours=24)
     chan_entries = await scan_audit(guild, discord.AuditLogAction.channel_delete, cutoff, guild.me.id)
     role_entries = await scan_audit(guild, discord.AuditLogAction.role_delete, cutoff, guild.me.id)
@@ -625,7 +637,7 @@ async def audit_rebuild(guild, progress):
         old_roles[e.target.id] = role
         await asyncio.sleep(0.25)
 
-    for key in ("chef_role", "admin_role", "locked_role"):
+    for key in ("chef_role", "buyers_role", "ordered_role", "admin_role", "locked_role"):
         old = gkey(guild.id, key)
         if old and int(old) in old_roles:
             gkey(guild.id, key, old_roles[int(old)].id)
@@ -839,11 +851,19 @@ def money(raw):
 
 
 def payout(total):
-    return max(10.0, round(total * 0.6, 2))
+    return max(10.0, round(total * 0.5, 2))
 
 
 def chef_role(guild):
     return guild.get_role(role_id(guild, "chef_role", CHEF_ROLE_ID))
+
+
+def buyers_role(guild):
+    return guild.get_role(role_id(guild, "buyers_role", BUYERS_ROLE_ID))
+
+
+def ordered_role(guild):
+    return guild.get_role(role_id(guild, "ordered_role", ORDERED_ROLE_ID))
 
 
 def admin_role_id(guild):
@@ -898,7 +918,7 @@ async def block_if_locked(itx):
     return True
 
 
-def setup_overwrites(guild, kind, chefs, me):
+def setup_overwrites(guild, kind, chefs, buyers, me):
     everyone = guild.default_role
     if kind == "hidden":
         ow = {everyone: discord.PermissionOverwrite(view_channel=False)}
@@ -908,13 +928,78 @@ def setup_overwrites(guild, kind, chefs, me):
     else:
         ow = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
                                                     read_message_history=True)}
+    if buyers:
+        ow[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                 add_reactions=True)
     if chefs:
         ow[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                 read_message_history=True, attach_files=True,
-                                                manage_messages=True)
+                                                manage_messages=True, add_reactions=True)
     ow[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True,
                                          manage_messages=True, embed_links=True, attach_files=True)
     return ow
+
+
+# ---------------------------------------------------------------- watermark
+FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+)
+
+
+def _font(size):
+    from PIL import ImageFont
+    for path in FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def watermark(data):
+    from PIL import Image, ImageDraw
+
+    img = Image.open(io.BytesIO(data)).convert("RGBA")
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    text = "Munchies 50% off"
+
+    target = img.width * 0.85
+    size = 24
+    while size < img.width:
+        f = _font(size)
+        if draw.textlength(text, font=f) >= target:
+            break
+        size += 4
+
+    f = _font(size)
+    width = draw.textlength(text, font=f)
+    try:
+        bbox = f.getbbox(text)
+        height = bbox[3] - bbox[1]
+        top = bbox[1]
+    except Exception:
+        height = size
+        top = 0
+
+    x = (img.width - width) / 2
+    y = (img.height - height) / 2 - top
+
+    draw.text((x + 5, y + 5), text, font=f, fill=(0, 0, 0, 130))
+    draw.text((x, y), text, font=f, fill=(255, 255, 255, 200))
+
+    out = Image.alpha_composite(img, layer).convert("RGB")
+    buf = io.BytesIO()
+    out.save(buf, "PNG")
+    buf.seek(0)
+    return buf
 
 
 # ---------------------------------------------------------------- embeds
@@ -956,9 +1041,9 @@ def build_panel(guild):
     e = base_embed("ORDER HERE",
                    f"{emoji} **{label}**\n\n"
                    "Pick a restaurant, then choose **Direct Order** or **Uber Eats**.\n\n"
-                   "🍟 **65% OFF • DIRECT + UBER EATS**\n"
-                   "**Direct:** 65% off every order.\n"
-                   "**Uber Eats:** 65% off · $14.00 minimum.\n\n"
+                   "🍟 **50% OFF • DIRECT + UBER EATS**\n"
+                   "**Direct:** 50% off every order.\n"
+                   "**Uber Eats:** 50% off · $14.00 minimum.\n\n"
                    "**QUICK STEPS**\n"
                    "1. Pick a restaurant.\n"
                    "2. Choose **Direct Order** or **Uber Eats**, then fill in the form.\n"
@@ -971,10 +1056,10 @@ def build_panel(guild):
 
 def build_pricing():
     e = base_embed("PRICING",
-                   "**65% OFF EVERYTHING**\n\n"
-                   "Every order is 65% off. No coupon, no minimum spend, no games.\n\n"
-                   "• Direct order — 65% off, minimum **$10.00**\n"
-                   "• Uber Eats — 65% off, minimum **$10.00**, $14.00 order minimum\n"
+                   "**50% OFF EVERYTHING**\n\n"
+                   "Every order is 50% off. No coupon, no minimum spend, no games.\n\n"
+                   "• Direct order — 50% off, minimum **$10.00**\n"
+                   "• Uber Eats — 50% off, minimum **$10.00**, $14.00 order minimum\n"
                    "• Anything under $20.00 is a flat **$10.00**\n\n"
                    "Use **Check Price** and the bot tells you exactly what you pay.")
     e.set_footer(text=f"{BRAND} • pricing")
@@ -994,7 +1079,7 @@ def build_restaurants():
                    "• Five Guys\n• Raising Cane's — *pickup only*\n• Buffalo Wild Wings\n"
                    "• Zaxby's\n• Applebee's\n\n"
                    "⚠️ **50% CHANCE OF WORKING • 3**\n"
-                   "• IHOP\n• Tropical Smoothie Cafe\n• Wingstop — *65% off · pickup only*")
+                   "• IHOP\n• Tropical Smoothie Cafe\n• Wingstop — *50% off · pickup only*")
     e.set_footer(text=f"{BRAND} • restaurants")
     return e
 
@@ -1038,6 +1123,44 @@ def build_payinfo():
     return e
 
 
+def build_howtoorder(guild):
+    def ref(name, fallback):
+        ch = discord.utils.get(guild.text_channels, name=name)
+        return ch.mention if ch else f"`#{fallback}`"
+
+    menu = ref("menu", "menu")
+    order = ref("order-here", "order-here")
+    vouches = ref("vouches", "vouches")
+
+    e = base_embed("🍔 How to Place an Order",
+                   f"Everything you need to know to get started with {BRAND}.")
+    e.add_field(name="🔷 Step 1 — Start a Group Order on UberEats", value=(
+        "1. Open the **UberEats** app\n"
+        f"2. Pick your restaurant *(check {menu} for supported stores)*\n"
+        "3. Tap the **cart icon** at the bottom\n"
+        "4. Tap **\"Start group order\"**\n"
+        "5. Add your items to the cart"), inline=False)
+    e.add_field(name="🔗 Step 2 — Get Your Group Link", value=(
+        "1. After starting the group order, tap **Share**\n"
+        "2. Copy the link — it looks like:\n"
+        "`ubereats.com/group-order/...`\n"
+        "3. Make sure your cart is set to **Pickup** if ordering from a Pickup Only store"),
+        inline=False)
+    e.add_field(name=f"🍔 Step 3 — Place Your Order with {BRAND}", value=(
+        f"1. Head to {order}\n"
+        "2. Paste your group link\n"
+        "3. Include your **address** *(if delivery)* and any extra notes\n"
+        "4. A **chef** will confirm and process your order"), inline=False)
+    e.add_field(name="❓ Troubleshooting", value=(
+        f"**Link expired?** — Start a new group order and re-share\n"
+        f"**Store not supported?** — Check the full list in {menu}\n"
+        f"**Issue with your order?** — Use the support button in {order}"), inline=False)
+    e.add_field(name="\u200b", value=f"After your order is done, drop a vouch in {vouches} to earn XP.",
+                inline=False)
+    e.set_footer(text=f"{BRAND} • how to order")
+    return e
+
+
 def build_rewards_board(guild):
     data = invites_all(guild.id)
     rows = sorted(data.items(), key=lambda kv: -len(kv[1].get("invited", [])))
@@ -1045,7 +1168,7 @@ def build_rewards_board(guild):
 
     e = base_embed("🏆 BIGBACK REWARD TALLY",
                    "**Invites → what you unlock.** Bars show the current server leader.\n"
-                   "Rewards stack on top of the 65% off. Nothing is capped.")
+                   "Rewards stack on top of the 50% off. Nothing is capped.")
     for need, desc, tag in MILESTONES:
         reached = top >= need
         filled = round(min(top, need) / need * 12)
@@ -1072,7 +1195,6 @@ async def refresh_rewards(guild):
 
 
 async def refresh_shop(guild, product):
-    """Force the shop panel to exist in its channel: edit it, or post it if missing."""
     if not guild:
         return False
     ch = guild.get_channel(gkey(guild.id, f"shop_{product}_channel") or 0) \
@@ -1183,7 +1305,7 @@ async def build_rewards(guild, ro, merge):
             "**The biggest discounts in this server aren't bought. They're earned.**\n\n"
             "Every person you pull into Munchies is a permanent mark on your tally. Invite them, "
             "and once they're in, push us outside the server too — group chats, other servers, "
-            "TikTok, Twitter, wherever you eat. Real invites count, and they stack on top of the 65%.\n\n"
+            "TikTok, Twitter, wherever you eat. Real invites count, and they stack on top of the 50%.\n\n"
             "**WHAT IT GETS YOU**\n"
             "• **10% extra off** every order at 10 invites\n"
             "• **Free orders** start at 20 and keep climbing\n"
@@ -1618,7 +1740,7 @@ class PriceModal(discord.ui.Modal, title=f"{BRAND} • Check Price"):
         e = base_embed("✅ CHECK PRICE")
         e.add_field(name="Checkout", value=f"${total:,.2f}", inline=True)
         e.add_field(name="You pay", value=f"**${payout(total):,.2f}**", inline=True)
-        e.add_field(name="Pricing", value="65% off every order. Minimum $10.00.", inline=False)
+        e.add_field(name="Pricing", value="50% off every order. Minimum $10.00.", inline=False)
         e.set_footer(text=BRAND.upper())
         await itx.response.send_message(embed=e, file=logo(), ephemeral=True)
 
@@ -1765,6 +1887,7 @@ async def open_ticket(itx, title, fields):
     guild, member = itx.guild, itx.user
     cat = discord.utils.get(guild.categories, name="TICKETS")
     chefs = chef_role(guild)
+    buyers = buyers_role(guild)
 
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -1772,6 +1895,9 @@ async def open_ticket(itx, title, fields):
                                              attach_files=True, read_message_history=True),
         guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
     }
+    if buyers:
+        overwrites[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                         add_reactions=True)
     if chefs:
         overwrites[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                         attach_files=True, read_message_history=True,
@@ -1859,7 +1985,7 @@ class Munchies(commands.Bot):
 
     async def on_ready(self):
         await self.change_presence(activity=discord.Activity(
-            type=discord.ActivityType.watching, name="65% off every order"))
+            type=discord.ActivityType.watching, name="50% off every order"))
         print(f"Logged in as {self.user}")
         for guild in self.guilds:
             try:
@@ -1966,6 +2092,44 @@ async def remove_duplicate_replies(message):
         pass
 
 
+@bot.listen("on_message")
+async def vouch_watermark(message):
+    if not message.guild or message.author.bot:
+        return
+    ch = message.channel
+    if ch.id != VOUCH_CHANNEL_ID and ch.name.casefold() not in ("vouches", "vouch"):
+        return
+
+    att = next((a for a in message.attachments
+                if (a.content_type or "").startswith(("image/", "video/"))), None)
+    if not att:
+        return
+
+    try:
+        data = await att.read()
+    except discord.HTTPException:
+        return
+
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        pass
+
+    caption = (message.content or "").strip()
+
+    if (att.content_type or "").startswith("image/"):
+        try:
+            buf = await bot.loop.run_in_executor(None, watermark, data)
+            await ch.send(content=caption or None, file=discord.File(buf, filename="vouch.png"))
+            return
+        except Exception as exc:
+            print("watermark failed", repr(exc))
+
+    buf = io.BytesIO(data)
+    label = f"{caption}\n**{BRAND} 50% off**".strip()
+    await ch.send(content=label, file=discord.File(buf, filename=att.filename))
+
+
 @bot.event
 async def on_presence_update(before, after):
     if before.status == after.status:
@@ -1999,6 +2163,15 @@ async def on_member_join(member):
     guild = member.guild
     if member.bot:
         return
+
+    wch = guild.get_channel(WELCOME_CHANNEL_ID)
+    if wch:
+        try:
+            await wch.send(
+                f"welcome {member.mention} to our server get started to ordering food , "
+                f"invite your friends and enjoying our good deal of 50% off")
+        except discord.HTTPException:
+            pass
 
     await asyncio.sleep(2)
     inviter = None
@@ -2111,6 +2284,18 @@ async def chefwatch(ctx):
     await ctx.reply(f"Chef watch ran. **{n}** chef(s) on duty.", mention_author=False)
 
 
+@bot.command(name="howtoorder")
+@commands.guild_only()
+async def howtoorder(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await ctx.send(embed=build_howtoorder(ctx.guild), file=logo())
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
 # ---------------------------------------------------------------- fake activity
 fake_tasks = {}
 
@@ -2122,7 +2307,7 @@ def fake_stars():
 def build_fake_order():
     shop = random.choice(FAKE_SHOPS)
     subtotal = round(random.uniform(35, 75), 2)
-    charged = round(subtotal * 0.65, 2)
+    charged = round(subtotal * 0.5, 2)
     saved = round(subtotal - charged, 2)
 
     e = discord.Embed(title="✅ Order Placed — munchies", color=COLOR)
@@ -2130,7 +2315,7 @@ def build_fake_order():
     e.add_field(name="Charged", value=f"**${charged:,.2f}**", inline=True)
     e.add_field(name="Subtotal", value=f"${subtotal:,.2f}", inline=True)
     e.add_field(name="Saved", value=f"**${saved:,.2f}**", inline=True)
-    e.add_field(name="Promo", value="🟢 65% off", inline=True)
+    e.add_field(name="Promo", value="🟢 50% off", inline=True)
     e.add_field(name="Type", value="🚗 Delivery", inline=True)
     e.set_footer(text="AutoMunch · munchies")
     return e
@@ -2257,8 +2442,22 @@ async def inroute(ctx):
         return await ctx.reply(problem, mention_author=False)
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
+
+    info = ticket_get(ctx.channel.id) or {}
+    owner = ctx.guild.get_member(info.get("owner")) if info.get("owner") else None
+
     await rename_ticket(ctx, "inroute")
+
+    if owner:
+        for role in (buyers_role(ctx.guild), ordered_role(ctx.guild)):
+            if role and role not in owner.roles:
+                try:
+                    await owner.add_roles(role, reason="order in route")
+                except discord.HTTPException:
+                    pass
+
     await ctx.reply("✅ Marked **in route**.", mention_author=False)
+    await ctx.channel.send(THANKS_TEXT)
 
 
 @bot.command()
@@ -2524,8 +2723,8 @@ async def overridesetup(ctx, mode: str = None):
         await asyncio.sleep(0.2)
 
     for key, name, colour, perms in CORE_ROLES:
-        fallback = {"chef_role": CHEF_ROLE_ID, "admin_role": ADMIN_ROLE_ID,
-                    "locked_role": LOCKED_ROLE_ID}[key]
+        fallback = {"chef_role": CHEF_ROLE_ID, "buyers_role": BUYERS_ROLE_ID,
+                    "ordered_role": ORDERED_ROLE_ID, "locked_role": LOCKED_ROLE_ID}.get(key, 0)
         try:
             role = guild.get_role(role_id(guild, key, fallback))
             if role is None:
@@ -2540,10 +2739,11 @@ async def overridesetup(ctx, mode: str = None):
         await asyncio.sleep(0.2)
 
     chefs = chef_role(guild)
+    buyers = buyers_role(guild)
     made = {}
     for cat_name, cat_kind, chans in SETUP_LAYOUT:
         try:
-            ow = setup_overwrites(guild, cat_kind, chefs, me)
+            ow = setup_overwrites(guild, cat_kind, chefs, buyers, me)
             cat = discord.utils.get(guild.categories, name=cat_name)
             if cat is None:
                 cat = await guild.create_category(cat_name, overwrites=ow, reason="overridesetup")
@@ -2565,7 +2765,7 @@ async def overridesetup(ctx, mode: str = None):
 
         for ch_name, ch_kind in chans:
             try:
-                chow = setup_overwrites(guild, ch_kind, chefs, me)
+                chow = setup_overwrites(guild, ch_kind, chefs, buyers, me)
                 existing = None if not keep else discord.utils.get(cat.channels, name=ch_name)
                 if existing:
                     await existing.edit(overwrites=chow, reason="overridesetup")
@@ -2590,10 +2790,13 @@ async def overridesetup(ctx, mode: str = None):
 
     def merge(base):
         d = dict(base)
+        if buyers:
+            d[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                    add_reactions=True)
         if chefs:
             d[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                    read_message_history=True, attach_files=True,
-                                                   manage_messages=True)
+                                                   manage_messages=True, add_reactions=True)
         d[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                             manage_channels=True, manage_messages=True,
                                             embed_links=True, attach_files=True)
@@ -2709,10 +2912,17 @@ async def autosetup(ctx):
 
     everyone = guild.default_role
     chefs = chef_role(guild)
+    buyers = buyers_role(guild)
     ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
                                                 read_message_history=True)}
-    staff = {chefs: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                read_message_history=True, attach_files=True)} if chefs else {}
+    staff = {}
+    if buyers:
+        staff[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                    add_reactions=True)
+    if chefs:
+        staff[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                   read_message_history=True, attach_files=True,
+                                                   manage_messages=True, add_reactions=True)
 
     def merge(base):
         d = dict(base)
@@ -2921,11 +3131,20 @@ async def rewardsetup(ctx):
     await ctx.reply("Building **REWARDS FOR BIGBACKS**…", mention_author=False)
 
     everyone = guild.default_role
+    chefs = chef_role(guild)
+    buyers = buyers_role(guild)
     ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
                                                 read_message_history=True)}
 
     def merge(base):
         d = dict(base)
+        if buyers:
+            d[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                    add_reactions=True)
+        if chefs:
+            d[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                   read_message_history=True, attach_files=True,
+                                                   manage_messages=True, add_reactions=True)
         d[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                             manage_channels=True, manage_messages=True,
                                             embed_links=True, attach_files=True)
@@ -2983,26 +3202,29 @@ async def xp_cmd(itx: discord.Interaction, member: discord.Member = None):
 # ---------------------------------------------------------------- setup
 async def build_default(guild, ctx):
     chefs = chef_role(guild)
+    buyers = buyers_role(guild)
     if not chefs:
         await ctx.reply("Chef role not found. Check CHEF_ROLE_ID.", mention_author=False)
         return
 
-    role_specs = [("Loyal Customer", 0xE8B33A), ("Buyers", 0x3BA55D), ("foodplug", 0x5865F2)]
+    role_specs = [("Loyal Customer", 0xE8B33A), ("foodplug", 0x5865F2)]
     for name, colour in role_specs:
         r = discord.utils.get(guild.roles, name=name)
         if not r:
             await guild.create_role(name=name, colour=discord.Color(colour), hoist=True, mentionable=True)
-    await chefs.edit(permissions=discord.Permissions(
-        send_messages=True, attach_files=True, read_message_history=True, manage_messages=True,
-        manage_threads=True, add_reactions=True, use_external_emojis=True))
+    await chefs.edit(permissions=CHEF_PERMS)
 
     everyone = guild.default_role
     ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False, read_message_history=True)}
     op = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                 read_message_history=True, attach_files=True)}
-    staff = {chefs: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                read_message_history=True, attach_files=True,
-                                                manage_messages=True)}
+    staff = {}
+    if buyers:
+        staff[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                    add_reactions=True)
+    staff[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                               read_message_history=True, attach_files=True,
+                                               manage_messages=True, add_reactions=True)
 
     def merge(base):
         d = dict(base)
