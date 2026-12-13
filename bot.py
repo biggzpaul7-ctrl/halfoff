@@ -60,6 +60,29 @@ MILESTONES = [
     (80, "5x free order + $25 + mystery prize", "5x FREE + $25 + MYSTERY"),
 ]
 
+# ---------------------------------------------------------------- layout spec
+SETUP_ROLES = [
+    ("Loyal Customer", 0xE8B33A, True, True),
+    ("Buyers", 0x3BA55D, True, True),
+    ("foodplug", 0x5865F2, True, True),
+]
+
+SETUP_LAYOUT = [
+    ("📌 START HERE", "ro", [("welcome", "ro"), ("rules", "ro"), ("announcements", "ro")]),
+    ("🍔 ORDER HERE", "ro", [("status", "ro"), ("order-here", "ro"), ("how-to-order", "ro")]),
+    ("💬 COMMUNITY", "op", [("general", "op"), ("vouches", "op")]),
+    ("🎫 SUPPORT", "ro", [("chefs-on-duty", "ro"), ("faq", "ro"), ("support", "op")]),
+    ("TICKETS", "hidden", []),
+]
+
+CORE_ROLES = (
+    ("chef_role", "Chef", 0xB71C1C, discord.Permissions(
+        send_messages=True, attach_files=True, read_message_history=True, manage_messages=True,
+        manage_threads=True, add_reactions=True, use_external_emojis=True)),
+    ("admin_role", "Admin", 0x5865F2, discord.Permissions(administrator=True)),
+    ("locked_role", "Locked", 0x808080, discord.Permissions.none()),
+)
+
 PRODUCTS = {
     "doordash": {
         "label": "DoorDash Account",
@@ -581,7 +604,7 @@ async def audit_rebuild(guild, progress):
     cutoff = discord.utils.utcnow() - datetime.timedelta(hours=24)
     chan_entries = await scan_audit(guild, discord.AuditLogAction.channel_delete, cutoff, guild.me.id)
     role_entries = await scan_audit(guild, discord.AuditLogAction.role_delete, cutoff, guild.me.id)
-    chan_entries.reverse()   # oldest delete first
+    chan_entries.reverse()
     role_entries.reverse()
 
     old_roles = {}
@@ -873,6 +896,25 @@ async def block_if_locked(itx):
         return False
     await itx.response.send_message("🔒 Ordering is locked while chefs are offline.", ephemeral=True)
     return True
+
+
+def setup_overwrites(guild, kind, chefs, me):
+    everyone = guild.default_role
+    if kind == "hidden":
+        ow = {everyone: discord.PermissionOverwrite(view_channel=False)}
+    elif kind == "op":
+        ow = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                    read_message_history=True, attach_files=True)}
+    else:
+        ow = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
+                                                    read_message_history=True)}
+    if chefs:
+        ow[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                read_message_history=True, attach_files=True,
+                                                manage_messages=True)
+    ow[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True,
+                                         manage_messages=True, embed_links=True, attach_files=True)
+    return ow
 
 
 # ---------------------------------------------------------------- embeds
@@ -2427,6 +2469,163 @@ async def restore(ctx):
             f"Rebuild done — **{added}** channels created, **{skipped}** already existed, "
             f"**{role_count}** roles created.\n"
             "Check category placements and permissions, then run `!saveall` so this can't happen again.")
+    except discord.Forbidden:
+        pass
+
+
+@bot.command(name="overridesetup")
+@commands.guild_only()
+async def overridesetup(ctx, mode: str = None):
+    """Force-build the entire layout, overwriting whatever is already there."""
+    guild = ctx.guild
+    if not is_admin(ctx.author, guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    me = guild.me
+    if not me.guild_permissions.manage_channels or not me.guild_permissions.manage_roles:
+        return await ctx.reply("I need **Manage Channels** and **Manage Roles**.", mention_author=False)
+
+    keep = (mode or "").lower() in ("keep", "edit")
+    total = sum(len(c) for _, _, c in SETUP_LAYOUT) + len(REWARD_CHANNELS) + 5
+    await ctx.reply(
+        f"⚠️ Full rebuild — `{len(SETUP_ROLES) + len(MILESTONES) + len(CORE_ROLES)}` roles, "
+        f"`{total}` channels across `{len(SETUP_LAYOUT) + 2}` categories.\n"
+        + ("Existing channels are **edited in place**."
+           if keep else
+           "Existing channels in those categories are **deleted and recreated** — message history there is lost. Use `!overridesetup keep` to preserve it.")
+        + "\nType `yes` within 30 seconds.", mention_author=False)
+
+    def check(m):
+        return (m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
+                and m.content.strip().lower() == "yes")
+
+    try:
+        await bot.wait_for("message", check=check, timeout=30)
+    except asyncio.TimeoutError:
+        return await ctx.reply("Cancelled.", mention_author=False)
+
+    author = ctx.author
+    await ctx.reply("Rebuilding everything…", mention_author=False)
+
+    report = {"roles": 0, "categories": 0, "channels": 0, "failed": 0}
+
+    for name, colour, hoist, mentionable in SETUP_ROLES:
+        try:
+            role = discord.utils.get(guild.roles, name=name)
+            if role is None:
+                await guild.create_role(name=name, colour=discord.Color(colour), hoist=hoist,
+                                        mentionable=mentionable, reason="overridesetup")
+                report["roles"] += 1
+            else:
+                await role.edit(colour=discord.Color(colour), hoist=hoist,
+                                mentionable=mentionable, reason="overridesetup")
+        except discord.HTTPException:
+            report["failed"] += 1
+        await asyncio.sleep(0.2)
+
+    for key, name, colour, perms in CORE_ROLES:
+        fallback = {"chef_role": CHEF_ROLE_ID, "admin_role": ADMIN_ROLE_ID,
+                    "locked_role": LOCKED_ROLE_ID}[key]
+        try:
+            role = guild.get_role(role_id(guild, key, fallback))
+            if role is None:
+                role = await guild.create_role(name=name, colour=discord.Color(colour),
+                                               permissions=perms, reason="overridesetup")
+                report["roles"] += 1
+            else:
+                await role.edit(permissions=perms, reason="overridesetup")
+            gkey(guild.id, key, role.id)
+        except discord.HTTPException:
+            report["failed"] += 1
+        await asyncio.sleep(0.2)
+
+    chefs = chef_role(guild)
+    made = {}
+    for cat_name, cat_kind, chans in SETUP_LAYOUT:
+        try:
+            ow = setup_overwrites(guild, cat_kind, chefs, me)
+            cat = discord.utils.get(guild.categories, name=cat_name)
+            if cat is None:
+                cat = await guild.create_category(cat_name, overwrites=ow, reason="overridesetup")
+                report["categories"] += 1
+            else:
+                await cat.edit(overwrites=ow, reason="overridesetup")
+        except discord.HTTPException:
+            report["failed"] += 1
+            continue
+        await asyncio.sleep(0.3)
+
+        if not keep:
+            for old in list(cat.channels):
+                try:
+                    await old.delete(reason="overridesetup")
+                except discord.HTTPException:
+                    report["failed"] += 1
+                await asyncio.sleep(0.3)
+
+        for ch_name, ch_kind in chans:
+            try:
+                chow = setup_overwrites(guild, ch_kind, chefs, me)
+                existing = None if not keep else discord.utils.get(cat.channels, name=ch_name)
+                if existing:
+                    await existing.edit(overwrites=chow, reason="overridesetup")
+                    ch = existing
+                else:
+                    ch = await guild.create_text_channel(ch_name, category=cat, overwrites=chow,
+                                                         reason="overridesetup")
+                    report["channels"] += 1
+                made[ch_name] = ch
+            except discord.HTTPException:
+                report["failed"] += 1
+            await asyncio.sleep(0.35)
+
+    for key, name in (("order_channel", "order-here"), ("status_channel", "status"),
+                      ("chefs_channel", "chefs-on-duty"), ("announce_channel", "announcements")):
+        if made.get(name):
+            gkey(guild.id, key, made[name].id)
+
+    everyone = guild.default_role
+    ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
+                                                read_message_history=True)}
+
+    def merge(base):
+        d = dict(base)
+        if chefs:
+            d[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                   read_message_history=True, attach_files=True,
+                                                   manage_messages=True)
+        d[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                            manage_channels=True, manage_messages=True,
+                                            embed_links=True, attach_files=True)
+        return d
+
+    try:
+        await build_rewards(guild, ro, merge)
+    except discord.HTTPException:
+        report["failed"] += 1
+
+    await autosetup(ctx)
+
+    pay = made.get("payment-info")
+    if pay and not [m async for m in pay.history(limit=1)]:
+        try:
+            await pay.send(embed=build_payinfo(), file=logo())
+        except discord.HTTPException:
+            pass
+
+    for product in PRODUCTS:
+        seed_stock(product)
+
+    await seed_texts(guild, made, force=True)
+    await ensure_panels(guild)
+    await evaluate_chefs(guild)
+
+    try:
+        await author.send(
+            f"Rebuild finished in **{guild.name}**.\n"
+            f"Roles created: **{report['roles']}** · categories created: **{report['categories']}** · "
+            f"channels created: **{report['channels']}** · failures: **{report['failed']}**\n"
+            "Everything is bound and panels are posted. Run `!saveall` now.")
     except discord.Forbidden:
         pass
 
