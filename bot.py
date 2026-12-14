@@ -2198,8 +2198,7 @@ async def open_ticket(itx, title, fields):
         guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
     }
     if buyers:
-        overwrites[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
-                                                         add_reactions=True)
+        overwrites[buyers] = discord.PermissionOverwrite(view_channel=False)
     if chefs:
         overwrites[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                         attach_files=True, read_message_history=True,
