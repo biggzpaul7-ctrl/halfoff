@@ -5,10 +5,13 @@ import json
 import os
 import pathlib
 import random
+import secrets
 import time
+import urllib.parse
 
 import aiohttp
 import discord
+from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
@@ -21,6 +24,16 @@ CASHAPP_TAG = os.getenv("CASHAPP_TAG", "$yourcashtag")
 VENMO_TAG = os.getenv("VENMO_TAG", "@yourvenmo")
 ZELLE_TAG = os.getenv("ZELLE_TAG", "you@email.com")
 APPLEPAY_TAG = os.getenv("APPLEPAY_TAG", "you@icloud.com")
+
+CLIENT_ID = os.getenv("DISCORD_CLIENT_ID")
+CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET")
+PUBLIC_BASE = os.getenv("PUBLIC_BASE", "").rstrip("/")
+OAUTH_REDIRECT = os.getenv("OAUTH_REDIRECT", f"{PUBLIC_BASE}/callback")
+WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
+WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
+
+TOKEN_URL = "https://discord.com/api/oauth2/token"
+ME_URL = "https://discord.com/api/users/@me"
 
 BRAND = "Munchies"
 COLOR = 0xB71C1C
@@ -46,8 +59,8 @@ AUTO_CATEGORY = "AUTOMATED SYSTEM"
 AUTO_LOG_CHANNEL = "checkout-logs"
 AUTO_PAY_CHANNEL = "payment-info"
 
-TEXT_CHANNELS = ("welcome", "rules", "how-to-order", "faq", "support",
-                 "announcements", "vouches", "order-here", "general")
+TEXT_CHANNELS = ("verify", "welcome", "rules", "how-to-order", "faq", "support",
+                 "announcements", "vouches", "order-here", "general", "menu")
 
 DELETE_REASON = "deleteall"
 SNAPSHOT_PREFIX = "_predelete"
@@ -59,7 +72,11 @@ WATCH_CHANNELS = (("status_channel", "status"),
                   ("order_channel", "order-here"),
                   ("chefs_channel", "chefs-on-duty"))
 
-THANKS_TEXT = ("Thank you for ordering with us and rate our service in an channel name vouches")
+ON_DUTY_STATES = (discord.Status.online, discord.Status.idle, discord.Status.dnd)
+
+THANKS_TEXT = "Thank you for ordering with us and rate our service in an channel name vouches"
+
+PULL_DELAY = 1.5
 
 MILESTONES = [
     (10, "10% extra off every order", "10% EXTRA OFF"),
@@ -75,10 +92,11 @@ SETUP_ROLES = [
 ]
 
 SETUP_LAYOUT = [
+    ("✅ VERIFY", "verify", [("verify", "verify")]),
     ("📌 START HERE", "ro", [("welcome", "ro"), ("rules", "ro"), ("announcements", "ro")]),
-    ("🍔 ORDER HERE", "ro", [("status", "ro"), ("order-here", "ro"), ("how-to-order", "ro")]),
-    ("💬 COMMUNITY", "op", [("general", "op"), ("vouches", "op")]),
-    ("🎫 SUPPORT", "ro", [("chefs-on-duty", "ro"), ("faq", "ro"), ("support", "op")]),
+    ("🍔 ORDER HERE", "ro", [("menu", "ro"), ("status", "ro"), ("order-here", "ro"), ("how-to-order", "ro")]),
+    ("💬 COMMUNITY", "ro", [("general", "ro"), ("vouches", "ro")]),
+    ("🎫 SUPPORT", "ro", [("chefs-on-duty", "ro"), ("faq", "ro"), ("support", "ro")]),
     ("TICKETS", "hidden", []),
 ]
 
@@ -88,10 +106,22 @@ CHEF_PERMS = discord.Permissions(
 
 CORE_ROLES = (
     ("chef_role", "Chef", 0xB71C1C, CHEF_PERMS),
-    ("buyers_role", "buyers", 0x3BA55D, discord.Permissions.none()),
+    ("buyers_role", "foodplug", 0x3BA55D, discord.Permissions.none()),
     ("ordered_role", "Ordered", 0xE8B33A, discord.Permissions.none()),
     ("locked_role", "Locked", 0x808080, discord.Permissions.none()),
 )
+
+DELIVERY_STORES = [
+    ("🐼", "Panda Express"), ("🍦", "Dairy Queen"), ("🍔", "Five Guys"),
+    ("🍗", "Zaxbys"), ("🔥", "Buffalo Wild Wings"), ("🥪", "Jersey Mikes"),
+    ("🌯", "Qdoba"), ("☕", "Dunkin'"), ("🍕", "Pizza Hut"), ("🥞", "IHOP"),
+    ("🐓", "Church's Chicken"), ("🌭", "Carl's Jr"), ("🍪", "Insomnia Cookies"),
+    ("🥤", "Jamba"), ("🥨", "Auntie Anne's"), ("🍎", "Applebee's"),
+]
+
+PICKUP_STORES = [
+    ("🍗", "Wingstop"), ("🐔", "Raising Canes"), ("🌮", "Taco Bell"),
+]
 
 PRODUCTS = {
     "doordash": {
@@ -218,6 +248,16 @@ def gkey(gid, key, value=None):
 def role_id(guild, key, fallback):
     rid = gkey(guild.id, key)
     return int(rid) if rid else fallback
+
+
+def token_get(uid):
+    return load_data().get("oauth", {}).get(str(uid))
+
+
+def token_set(uid, payload):
+    d = load_data()
+    d.setdefault("oauth", {})[str(uid)] = payload
+    save_data(d)
 
 
 def ticket_get(cid):
@@ -391,6 +431,7 @@ def rebind(guild):
     for key, name in (("order_channel", "order-here"), ("status_channel", "status"),
                       ("chefs_channel", "chefs-on-duty"), ("announce_channel", "announcements"),
                       ("rewards_channel", "rewards"), ("invites_channel", "invites"),
+                      ("verify_channel", "verify"),
                       ("auto_log_channel", AUTO_LOG_CHANNEL), ("auto_pay_channel", AUTO_PAY_CHANNEL)):
         ch = discord.utils.get(guild.text_channels, name=name)
         if ch:
@@ -411,7 +452,6 @@ def text_channels_of(guild):
 
 
 async def seed_texts(guild, made, force=False):
-    """Post the starter copy into known channels. force=True wipes the bot's old copy first."""
     order = made.get("order-here")
     general = made.get("general")
     vouches = made.get("vouches")
@@ -420,6 +460,7 @@ async def seed_texts(guild, made, force=False):
     vouch_ref = vouches.mention if vouches else "`#vouches`"
 
     texts = {
+        "verify": "**Verify to unlock the server.**\nPress the button, approve in Discord, and every channel opens up.",
         "welcome": (f"# Welcome to {BRAND}\n**50% off every order.** Pick a restaurant in {order_ref} "
                     "and a chef takes it from there."),
         "rules": ("**Rules**\n1. No chargebacks.\n2. One order per ticket.\n3. Always send a cart screenshot.\n"
@@ -884,13 +925,33 @@ def is_chef(member, guild):
     return bool(role and role in member.roles) or member.guild_permissions.administrator
 
 
-def online_chefs(guild):
-    """Chef-role humans who are actually on duty. DND and invisible do not count."""
+def chef_members(guild):
+    """Everyone holding the chef role. Presence never gates membership."""
     role = chef_role(guild)
     if not role:
         return []
-    return [m for m in role.members
-            if not m.bot and m.status in (discord.Status.online, discord.Status.idle)]
+    return [m for m in role.members if not m.bot]
+
+
+def available_chefs(guild):
+    """Who shows on the board. Empty whenever the shop isn't open."""
+    if state_of(guild) != "open":
+        return []
+
+    members = chef_members(guild)
+    if not members:
+        return []
+
+    live = [m for m in members if m.status in ON_DUTY_STATES]
+    if live:
+        return live
+
+    # Presence cache cold or intent off — never claim there's no chef while chefs exist.
+    return members
+
+
+def online_chefs(guild):
+    return available_chefs(guild)
 
 
 def is_ticket(ctx):
@@ -920,14 +981,11 @@ async def block_if_locked(itx):
 
 def setup_overwrites(guild, kind, chefs, buyers, me):
     everyone = guild.default_role
-    if kind == "hidden":
-        ow = {everyone: discord.PermissionOverwrite(view_channel=False)}
-    elif kind == "op":
-        ow = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                    read_message_history=True, attach_files=True)}
-    else:
+    if kind == "verify":
         ow = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
                                                     read_message_history=True)}
+    else:
+        ow = {everyone: discord.PermissionOverwrite(view_channel=False)}
     if buyers:
         ow[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
                                                  add_reactions=True)
@@ -1002,37 +1060,198 @@ def watermark(data):
     return buf
 
 
+# ---------------------------------------------------------------- oauth
+def authorize_url(nonce):
+    params = {
+        "client_id": CLIENT_ID or "",
+        "redirect_uri": OAUTH_REDIRECT,
+        "response_type": "code",
+        "scope": "identify guilds.join",
+        "state": nonce,
+        "prompt": "consent",
+    }
+    return "https://discord.com/oauth2/authorize?" + urllib.parse.urlencode(params)
+
+
+async def token_valid(uid):
+    entry = token_get(uid)
+    if not entry:
+        return None
+    if entry.get("expires", 0) > time.time() + 60:
+        return entry.get("access")
+
+    refresh = entry.get("refresh")
+    if not refresh:
+        return None
+
+    try:
+        async with bot.oauth.post(TOKEN_URL, data={
+            "client_id": CLIENT_ID or "",
+            "client_secret": CLIENT_SECRET or "",
+            "grant_type": "refresh_token",
+            "refresh_token": refresh,
+        }, headers={"Content-Type": "application/x-www-form-urlencoded"}) as r:
+            if r.status != 200:
+                return None
+            fresh = await r.json()
+    except Exception:
+        return None
+
+    token_set(uid, {
+        "access": fresh.get("access_token"),
+        "refresh": fresh.get("refresh_token", refresh),
+        "expires": time.time() + fresh.get("expires_in", 604800),
+        "user": entry.get("user"),
+    })
+    return fresh.get("access_token")
+
+
+def page(title, body, ok=True):
+    colour = "#3BA55D" if ok else "#B71C1C"
+    html = f"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{BRAND}</title>
+<style>
+body{{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
+background:#1e1f22;color:#f2f3f5;font-family:system-ui,sans-serif;text-align:center}}
+.card{{padding:48px 40px;border-radius:16px;background:#2b2d31;border-top:4px solid {colour};max-width:420px}}
+h1{{font-size:22px;margin:0 0 12px}}p{{margin:0;color:#b5bac1;line-height:1.5}}
+</style></head><body><div class="card"><h1>{title}</h1><p>{body}</p></div></body></html>"""
+    return web.Response(text=html, content_type="text/html")
+
+
+async def route_index(request):
+    return page("Munchies", "Verification service is running.", True)
+
+
+async def route_verify(request):
+    gid = request.query.get("guild")
+    if not gid or not gid.isdigit():
+        return page("Missing server", "Open the verify button inside the server.", False)
+    if not PUBLIC_BASE:
+        return page("Not configured", "PUBLIC_BASE is not set on the bot.", False)
+    nonce = secrets.token_urlsafe(18)
+    bot.oauth_states[nonce] = (int(gid), time.time())
+    raise web.HTTPFound(authorize_url(nonce))
+
+
+async def route_callback(request):
+    if request.query.get("error"):
+        return page("Cancelled", "You closed the prompt. Press Verify again.", False)
+
+    code = request.query.get("code")
+    state = request.query.get("state")
+    entry = bot.oauth_states.pop(state, None) if state else None
+    if not code or not entry:
+        return page("Link expired", "That verify link is stale. Press the button again.", False)
+
+    guild_id, _ = entry
+    guild = bot.get_guild(guild_id)
+    if not guild:
+        return page("Server missing", "The bot isn't in that server anymore.", False)
+
+    try:
+        async with bot.oauth.post(TOKEN_URL, data={
+            "client_id": CLIENT_ID or "",
+            "client_secret": CLIENT_SECRET or "",
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": OAUTH_REDIRECT,
+        }, headers={"Content-Type": "application/x-www-form-urlencoded"}) as r:
+            if r.status != 200:
+                print("token exchange failed", r.status, await r.text())
+                return page("Failed", "Discord rejected the code. Try again.", False)
+            tok = await r.json()
+
+        async with bot.oauth.get(ME_URL, headers={"Authorization": f"Bearer {tok['access_token']}"}) as r:
+            if r.status != 200:
+                return page("Failed", "Couldn't read your Discord profile.", False)
+            me = await r.json()
+    except Exception as exc:
+        print("callback failed", repr(exc))
+        return page("Failed", "Something broke. Try again.", False)
+
+    uid = int(me["id"])
+    token_set(uid, {
+        "access": tok["access_token"],
+        "refresh": tok.get("refresh_token"),
+        "expires": time.time() + tok.get("expires_in", 604800),
+        "user": me.get("username"),
+    })
+
+    role = buyers_role(guild)
+    try:
+        member = guild.get_member(uid)
+        if not member:
+            member = await guild.add_member(discord.Object(id=uid), tok["access_token"])
+        if role and member and role not in member.roles:
+            await member.add_roles(role, reason="verified")
+    except discord.HTTPException as exc:
+        print("verify grant failed", repr(exc))
+
+    return page("Verified", "You're in. Head back to Discord — every channel is unlocked.", True)
+
+
 # ---------------------------------------------------------------- embeds
 def state_of(guild):
     return gkey(guild.id, "state") or "open"
+
+
+def chef_line(guild, chefs):
+    return "\n".join(f"👨‍🍳 <@{c.id}> — Fast · direct & Uber Eats only · 1 order(s)" for c in chefs)
 
 
 def build_status(guild):
     emoji, label, line, sub = STATES[state_of(guild)]
     order = gkey(guild.id, "order_channel") or 0
     ann = gkey(guild.id, "announce_channel") or 0
-    chefs = online_chefs(guild)
+    chefs = available_chefs(guild)
+    open_now = state_of(guild) == "open"
 
     e = base_embed(f"{emoji} {BRAND.upper()}",
                    f"**ORDER HERE • {label}**\n\n{line}\n{sub.format(order=f'<#{order}>', ann=ann)}")
-    e.add_field(
-        name="👨‍🍳 AVAILABLE CHEFS",
-        value="\n".join(f"👨‍🍳 <@{c.id}> — Fast · direct & Uber Eats only · 1 order(s)" for c in chefs)
-        or "*No chef available*",
-        inline=False)
-    e.add_field(name="\u200b",
-                value=f"**{len(chefs)} chef{'s' if len(chefs) != 1 else ''} available now**"
-                if chefs else "**No chef available**", inline=False)
+
+    if chefs:
+        value = chef_line(guild, chefs)
+    elif open_now:
+        value = "*No chef available*"
+    else:
+        value = "*Shop closed — no chefs listed*"
+    e.add_field(name="👨‍🍳 AVAILABLE CHEFS", value=value, inline=False)
+
+    if chefs:
+        footer_line = f"**{len(chefs)} chef{'s' if len(chefs) != 1 else ''} available now**"
+    elif open_now:
+        footer_line = "**No chef available**"
+    else:
+        footer_line = "**Shop closed**"
+    e.add_field(name="\u200b", value=footer_line, inline=False)
+
     e.set_footer(text=f"{BRAND} • status")
     return e
 
 
 def build_chefboard(guild):
-    chefs = online_chefs(guild)
+    chefs = available_chefs(guild)
+    open_now = state_of(guild) == "open"
+
     e = base_embed("👨‍🍳 CHEFS ON DUTY")
-    e.description = ("\n".join(f"👨‍🍳 <@{c.id}> — Fast · direct & Uber Eats only · 1 order(s)" for c in chefs)
-                     if chefs else "**No chef available**\nA chef appears here the moment one is on duty.")
+    if chefs:
+        e.description = chef_line(guild, chefs)
+    elif open_now:
+        e.description = "**No chef available**\nA chef appears here the moment one is on duty."
+    else:
+        e.description = "**Shop closed**\nChefs are listed again as soon as the shop opens."
     e.set_footer(text=f"{BRAND} • {len(chefs)} available")
+    return e
+
+
+def build_verify(guild):
+    e = base_embed("✅ VERIFICATION",
+                   "**Verify to unlock the server.**\n\n"
+                   "Press **Verify** below, approve the Discord prompt, and every channel opens up. "
+                   "You only do this once.")
+    e.set_footer(text=f"{BRAND} • verify")
     return e
 
 
@@ -1066,22 +1285,34 @@ def build_pricing():
     return e
 
 
-def build_restaurants():
-    e = base_embed("Available Restaurants",
-                   "🍔 **26 spots live**\nPick one, then use **Direct Order** or **Uber Eats**.\n\n"
-                   "🍔 **RESTAURANTS • 18**\n"
-                   "• Domino's\n• Jersey Mike's\n• Papa John's\n• Round Table Pizza\n• Auntie Anne's\n"
-                   "• CAVA — *login required*\n• Carl's Jr.\n• Insomnia Cookies\n• Habit Burger\n"
-                   "• Krak Boba\n• BurgerFi\n• Jimmy John's\n• Jamba\n"
-                   "• Panda Express — *$49.99 limit per order*\n• Marco's Pizza\n• Steak 'n Shake\n"
-                   "• Smoothie King\n• Yogurtland\n\n"
-                   "🔗 **UBER EATS GROUP LINK REQUIRED (STILL 10/30) • 5**\n"
-                   "• Five Guys\n• Raising Cane's — *pickup only*\n• Buffalo Wild Wings\n"
-                   "• Zaxby's\n• Applebee's\n\n"
-                   "⚠️ **50% CHANCE OF WORKING • 3**\n"
-                   "• IHOP\n• Tropical Smoothie Cafe\n• Wingstop — *50% off · pickup only*")
-    e.set_footer(text=f"{BRAND} • restaurants")
+def build_menu(guild):
+    total = len(DELIVERY_STORES) + len(PICKUP_STORES)
+    open_now = state_of(guild) == "open"
+    dot = "🟢" if open_now else "🔴"
+    word = "open" if open_now else "closed"
+
+    e = base_embed("🍔 Munchies — Supported Stores",
+                   "These are the **only** stores that work with Munchies. "
+                   "Any other store **won't be accepted**.\n\n"
+                   f"{dot} Munchies is **{word}** • {total} stores • **50% off every order**")
+
+    half = (len(DELIVERY_STORES) + 1) // 2
+    left = "\n".join(f"{emo} {name}" for emo, name in DELIVERY_STORES[:half])
+    right = "\n".join(f"{emo} {name}" for emo, name in DELIVERY_STORES[half:])
+
+    e.add_field(name=f"🍔 **Delivery & Pickup • {len(DELIVERY_STORES)}**", value="\u200b", inline=False)
+    e.add_field(name="\u200b", value=left, inline=True)
+    e.add_field(name="\u200b", value=right, inline=True)
+
+    e.add_field(name=f"🛍️ **Pickup Only • {len(PICKUP_STORES)}**",
+                value="   ".join(f"{emo} {name}" for emo, name in PICKUP_STORES), inline=False)
+
+    e.set_footer(text=f"{BRAND} • All sales are final • Driver tip is never discounted")
     return e
+
+
+def build_restaurants(guild):
+    return build_menu(guild)
 
 
 def build_shop(product):
@@ -1152,7 +1383,7 @@ def build_howtoorder(guild):
         "3. Include your **address** *(if delivery)* and any extra notes\n"
         "4. A **chef** will confirm and process your order"), inline=False)
     e.add_field(name="❓ Troubleshooting", value=(
-        f"**Link expired?** — Start a new group order and re-share\n"
+        "**Link expired?** — Start a new group order and re-share\n"
         f"**Store not supported?** — Check the full list in {menu}\n"
         f"**Issue with your order?** — Use the support button in {order}"), inline=False)
     e.add_field(name="\u200b", value=f"After your order is done, drop a vouch in {vouches} to earn XP.",
@@ -1223,7 +1454,7 @@ async def refresh_shop(guild, product):
         return True
     except discord.HTTPException as exc:
         print("shop post failed", product, repr(exc))
-        return False
+    return False
 
 
 async def refresh_all_shops(guild):
@@ -1397,10 +1628,12 @@ async def set_no_chef_notice(guild, chan_key, chan_name, on):
 async def evaluate_chefs(guild):
     if not guild:
         return
-    chefs = online_chefs(guild)
+    chefs = available_chefs(guild)
     await refresh_boards(guild)
+
+    show_notice = state_of(guild) == "open" and not chefs
     for chan_key, chan_name in WATCH_CHANNELS:
-        await set_no_chef_notice(guild, chan_key, chan_name, not chefs)
+        await set_no_chef_notice(guild, chan_key, chan_name, show_notice)
     return len(chefs)
 
 
@@ -1639,6 +1872,75 @@ class OTPFetchButton(discord.ui.Button):
         if not code:
             return await itx.followup.send("No code yet — request it on the site, then tap again.")
         await itx.followup.send(embed=base_embed("🔑 LOGIN CODE", f"**{code}**\nfor `{self.email}`"), file=logo())
+
+
+# ---------------------------------------------------------------- verify view
+class VerifyView(discord.ui.View):
+    def __init__(self, guild_id):
+        super().__init__(timeout=None)
+        base = PUBLIC_BASE or "https://example.com"
+        self.add_item(discord.ui.Button(
+            label="Verify", emoji="✅", style=discord.ButtonStyle.success,
+            url=f"{base}/verify?guild={guild_id}"))
+
+
+# ---------------------------------------------------------------- pull views
+async def pull_from(ctx, source):
+    target = ctx.guild
+    if source.id == target.id:
+        return await ctx.reply("That's this server.", mention_author=False)
+
+    candidates = [m for m in source.members if not m.bot and not target.get_member(m.id)]
+    ready = [m for m in candidates if token_get(m.id)]
+
+    if not ready:
+        return await ctx.reply(
+            f"Nobody in **{source.name}** is verified and pullable right now.\n"
+            f"`{len(candidates)}` member(s) aren't here yet, but none of them have authorised the bot.",
+            mention_author=False)
+
+    await ctx.reply(
+        f"Pulling up to **{len(ready)}** verified member(s) from **{source.name}**. "
+        f"This takes ~{round(len(ready) * PULL_DELAY)}s.", mention_author=False)
+
+    pulled = failed = 0
+    for member in ready:
+        token = await token_valid(member.id)
+        if not token:
+            failed += 1
+            continue
+        try:
+            await target.add_member(discord.Object(id=member.id), token)
+            pulled += 1
+        except discord.HTTPException:
+            failed += 1
+        await asyncio.sleep(PULL_DELAY)
+
+    try:
+        await ctx.author.send(
+            f"Pull finished for **{target.name}** — **{pulled}** added, **{failed}** failed.\n"
+            f"Source: **{source.name}**")
+    except discord.Forbidden:
+        pass
+
+
+class PullPick(discord.ui.Select):
+    def __init__(self, options):
+        super().__init__(placeholder="Pick a server to pull from", options=options)
+
+    async def callback(self, itx):
+        source = bot.get_guild(int(self.values[0]))
+        if not source:
+            return await itx.response.send_message("That server vanished.", ephemeral=True)
+        await itx.response.defer(ephemeral=True, thinking=True)
+        await itx.followup.send(f"Starting pull from **{source.name}**…", ephemeral=True)
+        await pull_from(itx, source)
+
+
+class PullView(discord.ui.View):
+    def __init__(self, options):
+        super().__init__(timeout=180)
+        self.add_item(PullPick(options))
 
 
 # ---------------------------------------------------------------- auto core
@@ -1939,9 +2241,9 @@ class OrderPanel(discord.ui.View):
     async def price(self, itx, button):
         await itx.response.send_modal(PriceModal())
 
-    @discord.ui.button(label="Restaurants", emoji="🍔", style=discord.ButtonStyle.secondary, custom_id="munch:restaurants")
-    async def restaurants(self, itx, button):
-        await itx.response.send_message(embed=build_restaurants(), file=logo(), ephemeral=True)
+    @discord.ui.button(label="Menu", emoji="🍔", style=discord.ButtonStyle.secondary, custom_id="munch:menu")
+    async def menu(self, itx, button):
+        await itx.response.send_message(embed=build_menu(itx.guild), file=logo(), ephemeral=True)
 
     @discord.ui.button(label="Pricing", emoji="✅", style=discord.ButtonStyle.secondary, custom_id="munch:pricing")
     async def pricing(self, itx, button):
@@ -1954,7 +2256,10 @@ class Munchies(commands.Bot):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.invites = {}
         self.api = None
+        self.oauth = None
+        self.oauth_states = {}
         self.chef_watch = None
+        self.web = None
 
     async def cache_invites(self, guild):
         try:
@@ -1968,6 +2273,17 @@ class Munchies(commands.Bot):
             "Content-Type": "application/json",
             "User-Agent": f"{BRAND}/1.0",
         })
+        self.oauth = aiohttp.ClientSession(headers={"User-Agent": f"{BRAND}/1.0"})
+
+        app = web.Application()
+        app.router.add_get("/", route_index)
+        app.router.add_get("/verify", route_verify)
+        app.router.add_get("/callback", route_callback)
+        self.web = web.AppRunner(app)
+        await self.web.setup()
+        await web.TCPSite(self.web, WEB_HOST, WEB_PORT).start()
+        print(f"oauth server on {WEB_HOST}:{WEB_PORT}")
+
         self.add_view(OrderPanel())
         for product in PRODUCTS:
             self.add_view(ShopView(product))
@@ -1979,8 +2295,12 @@ class Munchies(commands.Bot):
     async def close(self):
         if self.chef_watch:
             self.chef_watch.cancel()
+        if self.web:
+            await self.web.cleanup()
         if self.api:
             await self.api.close()
+        if self.oauth:
+            await self.oauth.close()
         await super().close()
 
     async def on_ready(self):
@@ -1996,6 +2316,7 @@ class Munchies(commands.Bot):
             await self.cache_invites(guild)
             await refresh_boards(guild)
             await sync_panel(guild)
+            await sync_verify(guild)
             await refresh_rewards(guild)
             await refresh_all_shops(guild)
             await evaluate_chefs(guild)
@@ -2065,7 +2386,14 @@ async def sync_panel(guild):
                       lambda f: f.startswith(f"{BRAND} • order here"), build_panel, view=OrderPanel)
 
 
+async def sync_verify(guild):
+    await safe_upsert(guild, "verify_message", "verify_channel", "verify",
+                      lambda f: f.endswith(f"{BRAND} • verify"), build_verify,
+                      view=lambda: VerifyView(guild.id))
+
+
 async def ensure_panels(guild):
+    await sync_verify(guild)
     await sync_panel(guild)
     await refresh_boards(guild)
     await refresh_rewards(guild)
@@ -2266,12 +2594,25 @@ async def offline_cmd(ctx):
 @commands.guild_only()
 async def chefcheck(ctx):
     role = chef_role(ctx.guild)
-    chefs = online_chefs(ctx.guild)
-    await ctx.reply(
-        f"Chef role found: **{role.name if role else 'NO'}**\n"
-        f"You have it: **{'yes' if role in ctx.author.roles else 'NO'}**\n"
-        f"Your status as the bot sees it: **{ctx.author.status}**\n"
-        f"Chefs counted right now: **{len(chefs)}**", mention_author=False)
+    members = chef_members(ctx.guild)
+    shown = available_chefs(ctx.guild)
+    presence_on = bot.intents.presences
+
+    lines = [
+        f"Chef role found: **{role.name if role else 'NO'}**",
+        f"You have it: **{'yes' if role in ctx.author.roles else 'NO'}**",
+        f"Presence intent: **{'on' if presence_on else 'OFF'}**",
+        f"Chef-role members: **{len(members)}**",
+        f"Listed right now: **{len(shown)}** (state: **{state_of(ctx.guild)}**)",
+        "",
+        "**Presence as the bot sees it**",
+    ]
+    for m in members[:15]:
+        lines.append(f"`{m.display_name}` — {m.status}")
+    if not members:
+        lines.append("*nobody holds the chef role*")
+
+    await ctx.reply("\n".join(lines), mention_author=False)
     await evaluate_chefs(ctx.guild)
 
 
@@ -2281,7 +2622,7 @@ async def chefwatch(ctx):
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
     n = await evaluate_chefs(ctx.guild)
-    await ctx.reply(f"Chef watch ran. **{n}** chef(s) on duty.", mention_author=False)
+    await ctx.reply(f"Chef watch ran. **{n}** chef(s) listed.", mention_author=False)
 
 
 @bot.command(name="howtoorder")
@@ -2294,6 +2635,124 @@ async def howtoorder(ctx):
         await ctx.message.delete()
     except discord.HTTPException:
         pass
+
+
+@bot.command(name="menu")
+@commands.guild_only()
+async def menu(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await ctx.send(embed=build_menu(ctx.guild), file=logo())
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="pricing")
+@commands.guild_only()
+async def pricing_cmd(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await ctx.send(embed=build_pricing(), file=logo())
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+# ---------------------------------------------------------------- verify / pull
+@bot.command(name="verify")
+@commands.guild_only()
+async def verify(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    if not PUBLIC_BASE:
+        return await ctx.reply(
+            "Set `PUBLIC_BASE` in `.env` first — it has to be the public URL pointing at this bot.",
+            mention_author=False)
+    await ctx.send(embed=build_verify(ctx.guild), file=logo(), view=VerifyView(ctx.guild.id))
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="pullbot")
+@commands.guild_only()
+async def pullbot(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    options = []
+    for g in bot.guilds:
+        if g.id == ctx.guild.id:
+            continue
+        ready = sum(1 for m in g.members if not m.bot and token_get(m.id))
+        options.append(discord.SelectOption(
+            label=f"{g.name}"[:95],
+            value=str(g.id),
+            description=f"{g.member_count} members · {ready} pullable"[:95]))
+
+    if not options:
+        return await ctx.reply("The bot is only in this server — nothing to pull from.",
+                               mention_author=False)
+
+    options = options[:25]
+    await ctx.reply(
+        f"**{len(options)}** server(s) available. Pick one — only members who verified there can be pulled.",
+        view=PullView(options), mention_author=False)
+
+
+@bot.command(name="pullcount")
+@commands.guild_only()
+async def pullcount(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    d = load_data().get("oauth", {})
+    here = sum(1 for uid in d if ctx.guild.get_member(int(uid)))
+    await ctx.reply(f"**{len(d)}** account(s) authorised · **{here}** of them are in this server.",
+                    mention_author=False)
+
+
+# ---------------------------------------------------------------- command index
+CMD_GROUPS = {
+    "🎫 Tickets": ["claim", "inroute", "refund", "close"],
+    "🛒 Shop & Status": ["openshop", "closeshop", "maintenance", "online", "offline",
+                         "stock", "restocked", "seedstock", "paid", "deny", "panelpost",
+                         "otp", "menu", "pricing", "howtoorder"],
+    "✅ Verify & Pull": ["verify", "pullbot", "pullcount"],
+    "🏗️ Setup": ["setup", "overridesetup", "autosetup", "saveall", "deleteall", "restore",
+                  "templates", "deltemplate", "seedtexts", "reseed", "panel", "rewardsetup",
+                  "inviteseed"],
+    "🏆 Rewards": ["invites", "myinvite"],
+    "📈 Activity": ["fakevouch", "fakestop", "chefcheck", "chefwatch"],
+    "🔧 Misc": ["ping", "loadcmds"],
+}
+
+
+@bot.command(name="loadcmds")
+@commands.guild_only()
+async def loadcmds(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    e = base_embed("📖 COMMAND INDEX",
+                   f"**{len(bot.commands)}** commands loaded on this bot.")
+
+    listed = set()
+    for title, names in CMD_GROUPS.items():
+        found = [n for n in names if bot.get_command(n)]
+        listed.update(found)
+        if found:
+            e.add_field(name=title, value=" ".join(f"`!{n}`" for n in found), inline=False)
+
+    leftover = sorted(c.name for c in bot.commands if c.name not in listed)
+    if leftover:
+        e.add_field(name="📦 Other", value=" ".join(f"`!{n}`" for n in leftover), inline=False)
+
+    e.set_footer(text=f"{BRAND} • {len(bot.commands)} commands")
+    await ctx.reply(embed=e, file=logo(), mention_author=False)
 
 
 # ---------------------------------------------------------------- fake activity
@@ -2587,7 +3046,6 @@ async def deleteall(ctx):
 @bot.command(name="restore")
 @commands.guild_only()
 async def restore(ctx):
-    """Bring back everything the last !deleteall removed."""
     guild = ctx.guild
     if not is_admin(ctx.author, guild):
         return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
@@ -2675,7 +3133,6 @@ async def restore(ctx):
 @bot.command(name="overridesetup")
 @commands.guild_only()
 async def overridesetup(ctx, mode: str = None):
-    """Force-build the entire layout, overwriting whatever is already there."""
     guild = ctx.guild
     if not is_admin(ctx.author, guild):
         return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
@@ -2780,13 +3237,13 @@ async def overridesetup(ctx, mode: str = None):
             await asyncio.sleep(0.35)
 
     for key, name in (("order_channel", "order-here"), ("status_channel", "status"),
-                      ("chefs_channel", "chefs-on-duty"), ("announce_channel", "announcements")):
+                      ("chefs_channel", "chefs-on-duty"), ("announce_channel", "announcements"),
+                      ("verify_channel", "verify")):
         if made.get(name):
             gkey(guild.id, key, made[name].id)
 
     everyone = guild.default_role
-    ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
-                                                read_message_history=True)}
+    ro = {everyone: discord.PermissionOverwrite(view_channel=False)}
 
     def merge(base):
         d = dict(base)
@@ -2828,7 +3285,7 @@ async def overridesetup(ctx, mode: str = None):
             f"Rebuild finished in **{guild.name}**.\n"
             f"Roles created: **{report['roles']}** · categories created: **{report['categories']}** · "
             f"channels created: **{report['channels']}** · failures: **{report['failed']}**\n"
-            "Everything is bound and panels are posted. Run `!saveall` now.")
+            "Verify panel is posted. Run `!saveall` now.")
     except discord.Forbidden:
         pass
 
@@ -2885,7 +3342,6 @@ async def seedtexts(ctx, force: str = None):
 @bot.command(name="reseed")
 @commands.guild_only()
 async def reseed(ctx):
-    """Force-repost every starter message and every panel."""
     if not is_admin(ctx.author, ctx.guild):
         return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
 
@@ -2913,8 +3369,7 @@ async def autosetup(ctx):
     everyone = guild.default_role
     chefs = chef_role(guild)
     buyers = buyers_role(guild)
-    ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
-                                                read_message_history=True)}
+    ro = {everyone: discord.PermissionOverwrite(view_channel=False)}
     staff = {}
     if buyers:
         staff[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
@@ -3133,8 +3588,7 @@ async def rewardsetup(ctx):
     everyone = guild.default_role
     chefs = chef_role(guild)
     buyers = buyers_role(guild)
-    ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
-                                                read_message_history=True)}
+    ro = {everyone: discord.PermissionOverwrite(view_channel=False)}
 
     def merge(base):
         d = dict(base)
@@ -3215,9 +3669,9 @@ async def build_default(guild, ctx):
     await chefs.edit(permissions=CHEF_PERMS)
 
     everyone = guild.default_role
-    ro = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False, read_message_history=True)}
-    op = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                read_message_history=True, attach_files=True)}
+    hidden = {everyone: discord.PermissionOverwrite(view_channel=False)}
+    verify_ow = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
+                                                       read_message_history=True)}
     staff = {}
     if buyers:
         staff[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
@@ -3233,10 +3687,12 @@ async def build_default(guild, ctx):
         return d
 
     layout = [
-        ("📌 START HERE", [("welcome", ro), ("rules", ro), ("announcements", ro)]),
-        ("🍔 ORDER HERE", [("status", ro), ("order-here", ro), ("how-to-order", ro)]),
-        ("💬 COMMUNITY", [("general", op), ("vouches", op)]),
-        ("🎫 SUPPORT", [("chefs-on-duty", ro), ("faq", ro), ("support", op)]),
+        ("✅ VERIFY", [("verify", verify_ow)]),
+        ("📌 START HERE", [("welcome", hidden), ("rules", hidden), ("announcements", hidden)]),
+        ("🍔 ORDER HERE", [("menu", hidden), ("status", hidden), ("order-here", hidden),
+                           ("how-to-order", hidden)]),
+        ("💬 COMMUNITY", [("general", hidden), ("vouches", hidden)]),
+        ("🎫 SUPPORT", [("chefs-on-duty", hidden), ("faq", hidden), ("support", hidden)]),
     ]
 
     made = {}
@@ -3256,19 +3712,20 @@ async def build_default(guild, ctx):
         await guild.create_category("TICKETS", overwrites=merge(
             {everyone: discord.PermissionOverwrite(view_channel=False)}))
 
-    await build_rewards(guild, ro, merge)
+    await build_rewards(guild, hidden, merge)
 
     gkey(guild.id, "order_channel", made["order-here"].id)
     gkey(guild.id, "status_channel", made["status"].id)
     gkey(guild.id, "chefs_channel", made["chefs-on-duty"].id)
     gkey(guild.id, "announce_channel", made["announcements"].id)
+    gkey(guild.id, "verify_channel", made["verify"].id)
     gkey(guild.id, "chef_role", chefs.id)
     gkey(guild.id, "state", state_of(guild))
 
     await seed_texts(guild, made)
     await ensure_panels(guild)
     await evaluate_chefs(guild)
-    await ctx.send(f"Done. Roles, channels, panels, status board and rewards are live. Panel: {made['order-here'].mention}",
+    await ctx.send(f"Done. Everything is locked behind verify. Panel: {made['order-here'].mention}",
                    delete_after=30)
 
 
