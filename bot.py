@@ -2189,17 +2189,16 @@ async def open_ticket(itx, title, fields):
     guild, member = itx.guild, itx.user
     cat = discord.utils.get(guild.categories, name="TICKETS")
     chefs = chef_role(guild)
-    buyers = buyers_role(guild)
 
     overwrites = {
-        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        role: discord.PermissionOverwrite(view_channel=False)
+        for role in guild.roles
+    }
+    overwrites.update({
         member: discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                              attach_files=True, read_message_history=True),
         guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
-    }
-    if buyers:
-        overwrites[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
-                                                         add_reactions=True)
+    })
     if chefs:
         overwrites[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                         attach_files=True, read_message_history=True,
