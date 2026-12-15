@@ -2089,8 +2089,1794 @@ class VouchModal(discord.ui.Modal, title=f"{BRAND} • New Vouch"):
         into, need = level_progress(xp)
         await itx.followup.send(
             f"Vouch #{number} posted. **+25 XP** — level {level_of(xp)} ({into}/{need}).", ephemeral=True)
-
-
-class RestockModal(discord.ui.Modal):
+      class RestockModal(discord.ui.Modal):
     body = discord.ui.TextInput(label="Paste lines — one per row", style=discord.TextStyle.paragraph,
-                                max_length=4000
+                                max_length=4000)
+
+    def __init__(self, product):
+        super().__init__(title=f"Restock • {PRODUCTS[product]['label']}")
+        self.product = product
+        self.body.placeholder = {
+            "doordash": "email|password|phone|promo",
+            "tacobell": "email|reward",
+            "cfa": "email|password|reward:expiry",
+        }[product]
+
+    async def on_submit(self, itx):
+        await itx.response.defer(ephemeral=True, thinking=True)
+        good, bad = [], 0
+        for row in self.body.value.splitlines():
+            row = row.strip()
+            if not row:
+                continue
+            if parse_line(self.product, row):
+                good.append(row)
+            else:
+                bad += 1
+        total = stock_add(self.product, good)
+        await refresh_shop(itx.guild, self.product)
+
+        pinged = notify_all(self.product)
+        ch = itx.guild.get_channel(gkey(itx.guild.id, f"shop_{self.product}_channel") or 0)
+        if ch and pinged:
+            mentions = " ".join(f"<@{u}>" for u in pinged[:40])
+            await ch.send(f"🔔 **{PRODUCTS[self.product]['label']} restocked — {total} in stock.** {mentions}")
+            notify_clear(self.product)
+
+        await itx.followup.send(
+            f"Added **{len(good)}**. Stock is now **{total}**." + (f" Skipped **{bad}** malformed." if bad else ""),
+            ephemeral=True)
+
+
+class RestockPick(discord.ui.Select):
+    def __init__(self):
+        super().__init__(placeholder="Which product?", options=[
+            discord.SelectOption(label=PRODUCTS[p]["label"], value=p, emoji=PRODUCTS[p]["emoji"])
+            for p in PRODUCTS])
+
+    async def callback(self, itx):
+        await itx.response.send_modal(RestockModal(self.values[0]))
+
+
+class RestockView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=120)
+        self.add_item(RestockPick())
+
+
+# ---------------------------------------------------------------- otp flow
+class OTPProductSelect(discord.ui.Select):
+    def __init__(self, products):
+        super().__init__(placeholder="Pick a service", options=[
+            discord.SelectOption(label=PRODUCTS[p]["label"], value=p, emoji=PRODUCTS[p]["emoji"])
+            for p in products])
+
+    async def callback(self, itx):
+        product = self.values[0]
+        mine = [x for x in purchases_of(itx.user.id) if x["product"] == product]
+        if not mine:
+            return await itx.response.edit_message(content="No purchases for that one.", embed=None, view=None)
+        view = discord.ui.View(timeout=300)
+        view.add_item(OTPAccountSelect(product, mine[-25:]))
+        await itx.response.edit_message(
+            content="Pick the account you need a code for.", embed=None, view=view)
+
+
+class OTPAccountSelect(discord.ui.Select):
+    def __init__(self, product, items):
+        super().__init__(placeholder="Pick an account", options=[
+            discord.SelectOption(label=parse_line(product, i["line"])[0][:90],
+                                 description=f"...{parse_line(product, i['line'])[0][-20:]}",
+                                 value=str(n)) for n, i in enumerate(items)])
+        self.product = product
+        self.items = items
+
+    async def callback(self, itx):
+        item = self.items[int(self.values[0])]
+        email = parse_line(self.product, item["line"])[0]
+        await itx.response.defer(thinking=True)
+        code = await pull_otp(self.product, email)
+        if not code:
+            return await itx.followup.send(
+                f"No code yet for `{mask(email)}`. Trigger the login on the site, then open My accounts again.")
+        await itx.followup.send(embed=base_embed("🔑 LOGIN CODE", f"**{code}**\nfor `{email}`"), file=logo())
+
+
+# ---------------------------------------------------------------- tickets
+async def ensure_ticket_category(guild):
+    everyone = guild.default_role
+    ow = {
+        everyone: discord.PermissionOverwrite(view_channel=False),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                              manage_channels=True, manage_messages=True,
+                                              embed_links=True, attach_files=True),
+    }
+    chefs = chef_role(guild)
+    if chefs:
+        ow[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                read_message_history=True, attach_files=True,
+                                                manage_messages=True, manage_channels=True)
+
+    cat = discord.utils.get(guild.categories, name="TICKETS")
+    if cat is None:
+        cat = await guild.create_category("TICKETS", overwrites=ow, reason="ticket system")
+    else:
+        await cat.edit(overwrites=ow, reason="ticket system")
+    return cat
+
+
+async def open_ticket(itx, title, fields):
+    guild, member = itx.guild, itx.user
+    cat = await ensure_ticket_category(guild)
+    chefs = chef_role(guild)
+
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        member: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                             attach_files=True, read_message_history=True),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                              manage_channels=True, manage_messages=True,
+                                              embed_links=True, attach_files=True),
+    }
+    if chefs:
+        overwrites[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                        attach_files=True, read_message_history=True,
+                                                        manage_messages=True, manage_channels=True)
+
+    ch = await guild.create_text_channel(
+        name=f"{member.name}-inline"[:95], category=cat, overwrites=overwrites,
+        topic=f"order for {member} ({member.id})")
+    ticket_set(ch.id, {"owner": member.id, "claimer": None})
+
+    e = base_embed(title, f"**Customer:** {member.mention}")
+    for name, value in fields:
+        e.add_field(name=name, value=value[:1020], inline=False)
+    e.add_field(name="Files", value="Send your cart screenshot / files here.", inline=False)
+    e.set_footer(text=f"{BRAND} • {title}")
+
+    await ch.send(content=chefs.mention if chefs else None, embed=e, file=logo())
+    return ch
+
+
+# ---------------------------------------------------------------- panel view
+class OrderPanel(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Direct Order", emoji="🛵", style=discord.ButtonStyle.success, custom_id="munch:direct")
+    async def direct(self, itx, button):
+        if await block_if_locked(itx):
+            return
+        await itx.response.send_modal(DirectModal())
+
+    @discord.ui.button(label="Uber Eats", emoji="🔗", style=discord.ButtonStyle.danger, custom_id="munch:uber")
+    async def uber(self, itx, button):
+        if await block_if_locked(itx):
+            return
+        await itx.response.send_modal(UberModal())
+
+    @discord.ui.button(label="Check Price", emoji="🧾", style=discord.ButtonStyle.primary, custom_id="munch:price")
+    async def price(self, itx, button):
+        await itx.response.send_modal(PriceModal())
+
+    @discord.ui.button(label="Menu", emoji="🍔", style=discord.ButtonStyle.secondary, custom_id="munch:menu")
+    async def menu(self, itx, button):
+        await itx.response.send_message(embed=build_menu(itx.guild), file=logo(), ephemeral=True)
+
+    @discord.ui.button(label="Pricing", emoji="✅", style=discord.ButtonStyle.secondary, custom_id="munch:pricing")
+    async def pricing(self, itx, button):
+        await itx.response.send_message(embed=build_pricing(), file=logo(), ephemeral=True)
+
+
+# ---------------------------------------------------------------- bot
+class Munchies(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        self.invites = {}
+        self.api = None
+        self.oauth = None
+        self.oauth_states = {}
+        self.chef_watch = None
+        self.web = None
+
+    async def cache_invites(self, guild):
+        try:
+            self.invites[guild.id] = {i.code: i.uses for i in await guild.invites()}
+        except Exception:
+            self.invites[guild.id] = {}
+
+    async def setup_hook(self):
+        self.api = aiohttp.ClientSession(headers={
+            "x-api-key": OHMYOTP_KEY or "",
+            "Content-Type": "application/json",
+            "User-Agent": f"{BRAND}/1.0",
+        })
+        self.oauth = aiohttp.ClientSession(headers={"User-Agent": f"{BRAND}/1.0"})
+
+        app = web.Application()
+        app.router.add_get("/", route_index)
+        app.router.add_get("/verify", route_verify)
+        app.router.add_get("/callback", route_callback)
+        self.web = web.AppRunner(app)
+        await self.web.setup()
+        await web.TCPSite(self.web, WEB_HOST, WEB_PORT).start()
+        print(f"oauth server on {WEB_HOST}:{WEB_PORT}")
+
+        self.add_view(OrderPanel())
+        for product in PRODUCTS:
+            self.add_view(ShopView(product))
+        await self.load_extension("fixissue")
+        for command in (online_cmd, offline_cmd):
+            self.remove_command(command.name)
+            self.add_command(command)
+
+    async def close(self):
+        if self.chef_watch:
+            self.chef_watch.cancel()
+        if self.web:
+            await self.web.cleanup()
+        if self.api:
+            await self.api.close()
+        if self.oauth:
+            await self.oauth.close()
+        await super().close()
+
+    async def on_ready(self):
+        await self.change_presence(activity=discord.Activity(
+            type=discord.ActivityType.watching, name="50% off every order"))
+        print(f"Logged in as {self.user}")
+        for guild in self.guilds:
+            try:
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
+            except Exception as exc:
+                print("sync failed", exc)
+            await self.cache_invites(guild)
+            await refresh_boards(guild)
+            await sync_panel(guild)
+            await sync_verify(guild)
+            await refresh_rewards(guild)
+            await refresh_all_shops(guild)
+            await evaluate_chefs(guild)
+
+        if not self.chef_watch or self.chef_watch.done():
+            self.chef_watch = self.loop.create_task(chef_watch_loop())
+
+
+bot = Munchies()
+
+
+board_lock = asyncio.Lock()
+
+
+async def upsert(guild, key, chan_key, chan_name, marker, builder, view=None):
+    ch = guild.get_channel(gkey(guild.id, chan_key) or 0) \
+        or discord.utils.get(guild.text_channels, name=chan_name)
+    if not ch:
+        return
+    gkey(guild.id, chan_key, ch.id)
+
+    found = []
+    async for m in ch.history(limit=100):
+        if m.author.id == guild.me.id and m.embeds and marker(m.embeds[0].footer.text or ""):
+            found.append(m)
+    found.sort(key=lambda m: m.id)
+
+    if key == "status_message" and found and not gkey(guild.id, "state"):
+        text = found[0].embeds[0].description or ""
+        for name, info in STATES.items():
+            if info[1] in text:
+                gkey(guild.id, "state", name)
+
+    kwargs = {"view": view()} if view else {}
+    if found:
+        msg = found[0]
+        await msg.edit(embed=builder(guild), attachments=[logo()], **kwargs)
+        for extra in found[1:]:
+            try:
+                await extra.delete()
+            except discord.NotFound:
+                pass
+    else:
+        msg = await ch.send(embed=builder(guild), file=logo(), **kwargs)
+    gkey(guild.id, key, msg.id)
+
+
+async def safe_upsert(*args, **kwargs):
+    async with board_lock:
+        try:
+            await upsert(*args, **kwargs)
+        except Exception as exc:
+            print("board update failed", args[1], repr(exc))
+
+
+async def refresh_boards(guild):
+    if not guild:
+        return
+    await safe_upsert(guild, "status_message", "status_channel", "status",
+                      lambda f: f == f"{BRAND} • status", build_status)
+    await safe_upsert(guild, "chefs_message", "chefs_channel", "chefs-on-duty",
+                      lambda f: f.startswith(f"{BRAND} • ") and f.endswith(" available"), build_chefboard)
+
+
+async def sync_panel(guild):
+    await safe_upsert(guild, "panel_message", "order_channel", "order-here",
+                      lambda f: f.startswith(f"{BRAND} • order here"), build_panel, view=OrderPanel)
+
+
+async def sync_verify(guild):
+    await safe_upsert(guild, "verify_message", "verify_channel", "verify",
+                      lambda f: f.endswith(f"{BRAND} • verify"), build_verify,
+                      view=lambda: VerifyView(guild.id))
+
+
+async def ensure_panels(guild):
+    await sync_verify(guild)
+    await sync_panel(guild)
+    await refresh_boards(guild)
+    await refresh_rewards(guild)
+    await refresh_all_shops(guild)
+
+
+@bot.listen("on_message")
+async def remove_duplicate_replies(message):
+    if message.author.id != bot.user.id or not message.reference:
+        return
+    await asyncio.sleep(1.5)
+    seen = set()
+    try:
+        after = discord.Object(id=message.reference.message_id)
+        async for m in message.channel.history(after=after, limit=50, oldest_first=True):
+            if m.author.id != bot.user.id or not m.reference:
+                continue
+            sig = (m.reference.message_id, m.content)
+            if sig not in seen:
+                seen.add(sig)
+            elif m.id == message.id:
+                await m.delete()
+    except discord.NotFound:
+        pass
+
+
+@bot.listen("on_message")
+async def vouch_watermark(message):
+    if not message.guild or message.author.bot:
+        return
+    ch = message.channel
+    if ch.id != VOUCH_CHANNEL_ID and ch.name.casefold() not in ("vouches", "vouch"):
+        return
+
+    att = next((a for a in message.attachments
+                if (a.content_type or "").startswith(("image/", "video/"))), None)
+    if not att:
+        return
+
+    try:
+        data = await att.read()
+    except discord.HTTPException:
+        return
+
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        pass
+
+    caption = (message.content or "").strip()
+
+    if (att.content_type or "").startswith("image/"):
+        try:
+            buf = await bot.loop.run_in_executor(None, watermark, data)
+            await ch.send(content=caption or None, file=discord.File(buf, filename="vouch.png"))
+            return
+        except Exception as exc:
+            print("watermark failed", repr(exc))
+
+    buf = io.BytesIO(data)
+    label = f"{caption}\n**{BRAND} 50% off**".strip()
+    await ch.send(content=label, file=discord.File(buf, filename=att.filename))
+
+
+@bot.event
+async def on_presence_update(before, after):
+    if before.status == after.status:
+        return
+    role = chef_role(after.guild)
+    if role and role in after.roles:
+        await evaluate_chefs(after.guild)
+
+
+@bot.event
+async def on_member_update(before, after):
+    if [r.id for r in before.roles] == [r.id for r in after.roles]:
+        return
+    role = chef_role(after.guild)
+    if role and (role in before.roles or role in after.roles):
+        await evaluate_chefs(after.guild)
+
+
+@bot.event
+async def on_invite_create(invite):
+    await bot.cache_invites(invite.guild)
+
+
+@bot.event
+async def on_invite_delete(invite):
+    await bot.cache_invites(invite.guild)
+
+
+@bot.event
+async def on_member_join(member):
+    guild = member.guild
+    if member.bot:
+        return
+
+    wch = guild.get_channel(WELCOME_CHANNEL_ID)
+    if wch:
+        try:
+            await wch.send(
+                f"welcome {member.mention} to our server get started to ordering food , "
+                f"invite your friends and enjoying our good deal of 50% off")
+        except discord.HTTPException:
+            pass
+
+    await asyncio.sleep(2)
+    inviter = None
+    cached = bot.invites.get(guild.id, {})
+    try:
+        fresh = await guild.invites()
+    except Exception:
+        fresh = []
+    for inv in fresh:
+        if inv.inviter and inv.uses > cached.get(inv.code, 0):
+            inviter = inv.inviter
+            break
+    bot.invites[guild.id] = {i.code: i.uses for i in fresh}
+
+    if not inviter or inviter.id == member.id:
+        ch = guild.get_channel(gkey(guild.id, "invites_channel") or 0)
+        if ch:
+            await ch.send(embed=base_embed(
+                "📨 JOIN — NO INVITE MATCHED",
+                f"{member.mention} joined but no invite link could be matched "
+                "(vanity URL, expired link, or Discord lag)."), file=logo())
+        return
+
+    count, is_new = record_invite(guild.id, inviter.id, member.id)
+    if not is_new:
+        return
+    await announce_invite(guild, inviter, member, count)
+    await grant_milestones(guild, inviter, count)
+    await refresh_rewards(guild)
+
+
+@bot.event
+async def on_member_remove(member):
+    if member.bot:
+        return
+    if inviter_of(member.guild.id, member.id):
+        await refresh_rewards(member.guild)
+
+
+# ---------------------------------------------------------------- state
+async def set_state(ctx, state):
+    gkey(ctx.guild.id, "state", state)
+    emoji, label = STATES[state][:2]
+    await evaluate_chefs(ctx.guild)
+    await sync_panel(ctx.guild)
+    await ctx.reply(f"{emoji} **{label}**", mention_author=False)
+
+
+@bot.command(name="openshop", aliases=["open"])
+async def openshop(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    if is_ticket(ctx):
+        return await ctx.reply("You're in a ticket — use `!claim`, `!inroute`, `!refund` or `!close`.",
+                               mention_author=False)
+    await set_state(ctx, "open")
+
+
+@bot.command(name="closeshop")
+async def closeshop(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    if is_ticket(ctx):
+        return await ctx.reply("You're in a ticket — use `!close` to close the ticket.", mention_author=False)
+    await set_state(ctx, "closed")
+
+
+@bot.command()
+async def maintenance(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await set_state(ctx, "maintenance")
+
+
+@commands.command(name="online")
+@commands.guild_only()
+async def online_cmd(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await set_state(ctx, "open")
+
+
+@commands.command(name="offline")
+@commands.guild_only()
+async def offline_cmd(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await set_state(ctx, "closed")
+
+
+@bot.command()
+@commands.guild_only()
+async def chefcheck(ctx):
+    role = chef_role(ctx.guild)
+    members = chef_members(ctx.guild)
+    shown = available_chefs(ctx.guild)
+    presence_on = bot.intents.presences
+
+    lines = [
+        f"Chef role found: **{role.name if role else 'NO'}**",
+        f"You have it: **{'yes' if role in ctx.author.roles else 'NO'}**",
+        f"Presence intent: **{'on' if presence_on else 'OFF'}**",
+        f"Chef-role members: **{len(members)}**",
+        f"Listed right now: **{len(shown)}** (state: **{state_of(ctx.guild)}**)",
+        "",
+        "**Presence as the bot sees it**",
+    ]
+    for m in members[:15]:
+        lines.append(f"`{m.display_name}` — {m.status}")
+    if not members:
+        lines.append("*nobody holds the chef role*")
+
+    await ctx.reply("\n".join(lines), mention_author=False)
+    await evaluate_chefs(ctx.guild)
+
+
+@bot.command(name="chefwatch")
+@commands.guild_only()
+async def chefwatch(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    n = await evaluate_chefs(ctx.guild)
+    await ctx.reply(f"Chef watch ran. **{n}** chef(s) listed.", mention_author=False)
+
+
+@bot.command(name="howtoorder")
+@commands.guild_only()
+async def howtoorder(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await ctx.send(embed=build_howtoorder(ctx.guild), file=logo())
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="menu")
+@commands.guild_only()
+async def menu(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await ctx.send(embed=build_menu(ctx.guild), file=logo())
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="pricing")
+@commands.guild_only()
+async def pricing_cmd(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await ctx.send(embed=build_pricing(), file=logo())
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+# ---------------------------------------------------------------- verify / pull
+@bot.command(name="verify")
+@commands.guild_only()
+async def verify(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    if not PUBLIC_BASE:
+        return await ctx.reply(
+            "Set `PUBLIC_BASE` in `.env` first — it has to be the public URL pointing at this bot.",
+            mention_author=False)
+    await ctx.send(embed=build_verify(ctx.guild), file=logo(), view=VerifyView(ctx.guild.id))
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="pullbot")
+@commands.guild_only()
+async def pullbot(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    options = []
+    for g in bot.guilds:
+        if g.id == ctx.guild.id:
+            continue
+        ready = sum(1 for m in g.members if not m.bot and token_get(m.id))
+        options.append(discord.SelectOption(
+            label=f"{g.name}"[:95],
+            value=str(g.id),
+            description=f"{g.member_count} members · {ready} pullable"[:95]))
+
+    if not options:
+        return await ctx.reply("The bot is only in this server — nothing to pull from.",
+                               mention_author=False)
+
+    options = options[:25]
+    await ctx.reply(
+        f"**{len(options)}** server(s) available. Pick one — only members who verified there can be pulled.",
+        view=PullView(options), mention_author=False)
+
+
+@bot.command(name="pullcount")
+@commands.guild_only()
+async def pullcount(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    d = load_data().get("oauth", {})
+    here = sum(1 for uid in d if ctx.guild.get_member(int(uid)))
+    await ctx.reply(f"**{len(d)}** account(s) authorised · **{here}** of them are in this server.",
+                    mention_author=False)
+
+
+# ---------------------------------------------------------------- command index
+CMD_GROUPS = {
+    "🎫 Tickets": ["claim", "inroute", "refund", "close", "fixtickets"],
+    "🛒 Shop & Status": ["openshop", "closeshop", "maintenance", "online", "offline",
+                         "stock", "restocked", "seedstock", "paid", "deny", "panelpost",
+                         "otp", "menu", "pricing", "howtoorder"],
+    "✅ Verify & Pull": ["verify", "pullbot", "pullcount", "roleids"],
+    "🏗️ Setup": ["setup", "overridesetup", "autosetup", "saveall", "deleteall", "restore",
+                  "templates", "deltemplate", "seedtexts", "reseed", "panel", "rewardsetup",
+                  "inviteseed"],
+    "🏆 Rewards": ["invites", "myinvite"],
+    "📈 Activity": ["fakevouch", "fakestop", "chefcheck", "chefwatch"],
+    "🔧 Misc": ["ping", "loadcmds"],
+}
+
+
+@bot.command(name="loadcmds")
+@commands.guild_only()
+async def loadcmds(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    e = base_embed("📖 COMMAND INDEX",
+                   f"**{len(bot.commands)}** commands loaded on this bot.")
+
+    listed = set()
+    for title, names in CMD_GROUPS.items():
+        found = [n for n in names if bot.get_command(n)]
+        listed.update(found)
+        if found:
+            e.add_field(name=title, value=" ".join(f"`!{n}`" for n in found), inline=False)
+
+    leftover = sorted(c.name for c in bot.commands if c.name not in listed)
+    if leftover:
+        e.add_field(name="📦 Other", value=" ".join(f"`!{n}`" for n in leftover), inline=False)
+
+    e.set_footer(text=f"{BRAND} • {len(bot.commands)} commands")
+    await ctx.reply(embed=e, file=logo(), mention_author=False)
+
+
+# ---------------------------------------------------------------- fake activity
+fake_tasks = {}
+
+
+def fake_stars():
+    return random.choices([5, 4, 3], weights=[6, 3, 1])[0]
+
+
+def build_fake_order():
+    shop = random.choice(FAKE_SHOPS)
+    subtotal = round(random.uniform(35, 75), 2)
+    charged = round(subtotal * 0.5, 2)
+    saved = round(subtotal - charged, 2)
+
+    e = discord.Embed(title="✅ Order Placed — munchies", color=COLOR)
+    e.add_field(name="Store", value=f"**{shop}**", inline=True)
+    e.add_field(name="Charged", value=f"**${charged:,.2f}**", inline=True)
+    e.add_field(name="Subtotal", value=f"${subtotal:,.2f}", inline=True)
+    e.add_field(name="Saved", value=f"**${saved:,.2f}**", inline=True)
+    e.add_field(name="Promo", value="🟢 50% off", inline=True)
+    e.add_field(name="Type", value="🚗 Delivery", inline=True)
+    e.set_footer(text="AutoMunch · munchies")
+    return e
+
+
+async def post_fake_vouch(ch):
+    humans = [m for m in ch.guild.members if not m.bot]
+    who = f"<@{random.choice(humans).id}>" if humans else "—"
+    rating = fake_stars()
+
+    e = discord.Embed(title=f"⭐ {BRAND.upper()} VOUCH", color=COLOR,
+                      description=random.choice(FAKE_VOUCH_MESSAGES))
+    e.set_thumbnail(url=f"attachment://{LOGO}")
+    e.add_field(name="Stars", value="⭐" * rating, inline=True)
+    e.add_field(name="Vouched by", value=who, inline=True)
+    e.add_field(name="Vouched at", value=f"<t:{int(discord.utils.utcnow().timestamp())}:f>", inline=False)
+    e.set_footer(text=f"⭐ {rating}/5 • Vouch #{next_vouch()}")
+    await ch.send(embed=e, file=logo())
+
+
+async def fake_vouch_loop(ch, count):
+    for i in range(count):
+        await post_fake_vouch(ch)
+        if i == count - 1:
+            break
+        delay = FAKE_VOUCH_DELAYS[i] if i < len(FAKE_VOUCH_DELAYS) \
+            else max(random.randint(1, 20), random.randint(1, 20))
+        await asyncio.sleep(delay * 60)
+
+
+async def fake_order_loop(ch, count):
+    for i in range(count):
+        await ch.send(embed=build_fake_order())
+        if i < count - 1:
+            await asyncio.sleep(random.randint(5, 20) * 60)
+
+
+@bot.command(name="fakevouch")
+@commands.guild_only()
+async def fakevouch(ctx, vouches: int = 10, orders: int = 10):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    if fake_tasks.get(ctx.guild.id):
+        return await ctx.reply("Already running — `!fakestop` first.", mention_author=False)
+
+    vch = ctx.guild.get_channel(FAKE_VOUCH_CHANNEL_ID)
+    och = ctx.guild.get_channel(FAKE_ORDER_CHANNEL_ID)
+    if not vch or not och:
+        return await ctx.reply("One of the two target channels isn't reachable.", mention_author=False)
+
+    vouches, orders = max(1, vouches), max(1, orders)
+    tasks = [bot.loop.create_task(fake_vouch_loop(vch, vouches)),
+             bot.loop.create_task(fake_order_loop(och, orders))]
+    fake_tasks[ctx.guild.id] = tasks
+
+    await ctx.reply(f"Started — **{vouches}** vouches in {vch.mention}, **{orders}** orders in {och.mention}.",
+                    mention_author=False)
+
+    async def wait():
+        await asyncio.gather(*tasks, return_exceptions=True)
+        fake_tasks.pop(ctx.guild.id, None)
+
+    bot.loop.create_task(wait())
+
+
+@bot.command(name="fakestop")
+@commands.guild_only()
+async def fakestop(ctx):
+    tasks = fake_tasks.pop(ctx.guild.id, None)
+    if not tasks:
+        return await ctx.reply("Nothing running.", mention_author=False)
+    for task in tasks:
+        task.cancel()
+    await ctx.reply("Stopped.", mention_author=False)
+
+
+# ---------------------------------------------------------------- ticket cmds
+def ticket_guard(ctx):
+    if not is_ticket(ctx):
+        return "This isn't a ticket."
+    info = ticket_get(ctx.channel.id)
+    if info and info.get("claimer") and info["claimer"] != ctx.author.id \
+            and not ctx.author.guild_permissions.administrator:
+        return f"Claimed by <@{info['claimer']}>."
+    return None
+
+
+async def rename_ticket(ctx, suffix):
+    info = ticket_get(ctx.channel.id) or {}
+    owner = ctx.guild.get_member(info.get("owner")) if info.get("owner") else None
+    base = owner.name if owner else "order"
+    await ctx.channel.edit(name=f"{base}-{suffix}"[:95])
+
+
+@bot.command()
+async def claim(ctx):
+    if not is_ticket(ctx):
+        return await ctx.reply("This isn't a ticket.", mention_author=False)
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+
+    info = ticket_get(ctx.channel.id) or {"owner": ctx.author.id}
+    if info.get("claimer") == ctx.author.id:
+        return await ctx.reply("You already claimed this one.", mention_author=False)
+    if info.get("claimer"):
+        return await ctx.reply(f"Already claimed by <@{info['claimer']}>.", mention_author=False)
+
+    info["claimer"] = ctx.author.id
+    ticket_set(ctx.channel.id, info)
+
+    buyers = buyers_role(ctx.guild)
+    if buyers:
+        await ctx.channel.set_permissions(buyers, overwrite=None)
+    chefs = chef_role(ctx.guild)
+    if chefs:
+        await ctx.channel.set_permissions(chefs, send_messages=False, view_channel=True,
+                                          read_message_history=True, attach_files=True)
+    await ctx.channel.set_permissions(ctx.author, send_messages=True, view_channel=True,
+                                      read_message_history=True, attach_files=True, manage_messages=True)
+    await ctx.reply(f"**{ctx.author.display_name}** has claimed the ticket!", mention_author=False)
+
+
+@bot.command(name="inroute", aliases=["done"])
+async def inroute(ctx):
+    problem = ticket_guard(ctx)
+    if problem:
+        return await ctx.reply(problem, mention_author=False)
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+
+    info = ticket_get(ctx.channel.id) or {}
+    owner = ctx.guild.get_member(info.get("owner")) if info.get("owner") else None
+
+    await rename_ticket(ctx, "inroute")
+
+    if owner:
+        for role in (buyers_role(ctx.guild), ordered_role(ctx.guild)):
+            if role and role not in owner.roles:
+                try:
+                    await owner.add_roles(role, reason="order in route")
+                except discord.HTTPException:
+                    pass
+
+    await ctx.reply("✅ Marked **in route**.", mention_author=False)
+    await ctx.channel.send(THANKS_TEXT)
+
+
+@bot.command()
+async def refund(ctx):
+    problem = ticket_guard(ctx)
+    if problem:
+        return await ctx.reply(problem, mention_author=False)
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await rename_ticket(ctx, "refund awaiting")
+    await ctx.reply("↩️ Marked **refund awaiting**.", mention_author=False)
+
+
+@bot.command(name="close")
+async def close_cmd(ctx):
+    if not is_ticket(ctx):
+        if not is_chef(ctx.author, ctx.guild):
+            return await ctx.reply("Chefs only.", mention_author=False)
+        return await ctx.reply("Not a ticket — use `!closeshop` to close the shop.", mention_author=False)
+
+    problem = ticket_guard(ctx)
+    if problem:
+        return await ctx.reply(problem, mention_author=False)
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    ticket_del(ctx.channel.id)
+    await ctx.reply("Closing ticket in 5 seconds…", mention_author=False)
+    await asyncio.sleep(5)
+    await ctx.channel.delete()
+
+
+@bot.command(name="roleids")
+@commands.guild_only()
+async def roleids(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    d = load_data()
+    g = d.get(str(ctx.guild.id), {})
+    for key in ("chef_role", "buyers_role", "ordered_role", "locked_role"):
+        g.pop(key, None)
+    save_data(d)
+    await ctx.reply("Stored role IDs cleared — the new IDs apply now. "
+                    "Run `!fixtickets` to re-lock existing tickets.", mention_author=False)
+
+
+@bot.command(name="fixtickets")
+@commands.guild_only()
+async def fixtickets(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    cat = discord.utils.get(ctx.guild.categories, name="TICKETS")
+    if not cat:
+        return await ctx.reply("No TICKETS category here.", mention_author=False)
+
+    chefs = chef_role(ctx.guild)
+    fixed = 0
+    for ch in list(cat.text_channels):
+        info = ticket_get(ch.id)
+        if not info:
+            continue
+        owner = ctx.guild.get_member(info.get("owner"))
+        ow = {
+            ctx.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            ctx.guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                      manage_channels=True, manage_messages=True,
+                                                      embed_links=True, attach_files=True),
+        }
+        if owner:
+            ow[owner] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                    attach_files=True, read_message_history=True,
+                                                    manage_messages=bool(info.get("claimer")))
+        if chefs:
+            ow[chefs] = discord.PermissionOverwrite(view_channel=True,
+                                                    send_messages=not info.get("claimer"),
+                                                    read_message_history=True, attach_files=True,
+                                                    manage_messages=True, manage_channels=True)
+        try:
+            await ch.edit(overwrites=ow)
+            fixed += 1
+        except discord.HTTPException as exc:
+            print("ticket fix failed", ch.id, repr(exc))
+        await asyncio.sleep(0.3)
+    await ctx.reply(f"Re-locked **{fixed}** ticket(s).", mention_author=False)
+
+
+# ---------------------------------------------------------------- templates cmds
+@bot.command(name="saveall")
+@commands.guild_only()
+async def saveall(ctx):
+    guild = ctx.guild
+    if not is_admin(ctx.author, guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    await ctx.reply("What would you like to name this template?", mention_author=False)
+
+    def check(m):
+        return m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
+
+    try:
+        msg = await bot.wait_for("message", check=check, timeout=90)
+    except asyncio.TimeoutError:
+        return await ctx.reply("Timed out — run `!saveall` again.", mention_author=False)
+
+    name = msg.content.strip()[:40]
+    if not name:
+        return await ctx.reply("Empty name — cancelled.", mention_author=False)
+
+    payload = snapshot(guild)
+    template_save(name, payload)
+
+    await ctx.reply(
+        f"successfully saved as **{name}**\n"
+        f"`{len(payload['roles'])}` roles · `{len(payload['categories'])}` categories · "
+        f"`{len(payload['channels'])}` channels.", mention_author=False)
+
+
+@bot.command(name="deleteall")
+@commands.guild_only()
+async def deleteall(ctx):
+    guild = ctx.guild
+    if not is_admin(ctx.author, guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    if not guild.me.guild_permissions.manage_channels:
+        return await ctx.reply("I need **Manage Channels**.", mention_author=False)
+
+    roles = [r for r in guild.roles if not r.is_default() and not r.managed]
+    await ctx.reply(
+        f"⚠️ This deletes **{len(guild.channels)}** channels and **{len(roles)}** roles.\n"
+        "Type `yes` within 30 seconds to confirm. A snapshot is saved automatically first.",
+        mention_author=False)
+
+    def check(m):
+        return (m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
+                and m.content.strip().lower() == "yes")
+
+    try:
+        await bot.wait_for("message", check=check, timeout=30)
+    except asyncio.TimeoutError:
+        return await ctx.reply("Cancelled.", mention_author=False)
+
+    author = ctx.author
+    snap_name = f"{SNAPSHOT_PREFIX}_{int(time.time())}"
+    try:
+        template_save(snap_name, snapshot(guild))
+        prune_snapshots()
+    except Exception as exc:
+        print("snapshot failed", repr(exc))
+
+    await ctx.reply(f"Deleting everything… (saved `{snap_name}` first)", mention_author=False)
+    await asyncio.sleep(2)
+
+    channels = sorted(guild.channels,
+                      key=lambda c: 0 if c.type is not discord.ChannelType.category else 1)
+    removed = 0
+    for ch in channels:
+        try:
+            await ch.delete(reason=DELETE_REASON)
+            removed += 1
+        except discord.HTTPException:
+            pass
+        await asyncio.sleep(0.3)
+
+    rremoved = 0
+    for role in list(guild.roles):
+        if role.is_default() or role.managed:
+            continue
+        try:
+            await role.delete(reason=DELETE_REASON)
+            rremoved += 1
+        except discord.HTTPException:
+            pass
+        await asyncio.sleep(0.3)
+
+    try:
+        await author.send(f"Deleted **{removed}** channels and **{rremoved}** roles.\n"
+                          f"Snapshot saved as `{snap_name}` — run `!restore` to bring it back.")
+    except discord.Forbidden:
+        pass
+
+
+@bot.command(name="restore")
+@commands.guild_only()
+async def restore(ctx):
+    guild = ctx.guild
+    if not is_admin(ctx.author, guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    if not guild.me.guild_permissions.manage_channels or not guild.me.guild_permissions.manage_roles:
+        return await ctx.reply("I need **Manage Channels** and **Manage Roles**.", mention_author=False)
+
+    snaps = sorted(snapshots_all().items(), key=lambda kv: -kv[1].get("saved", 0))
+
+    if snaps:
+        name, payload = snaps[0]
+        await ctx.reply(
+            f"Found snapshot `{name}` from <t:{payload.get('saved', 0)}:R> — "
+            f"`{len(payload.get('roles', []))}` roles, `{len(payload.get('channels', []))}` channels.\n"
+            "Type `yes` to restore it.", mention_author=False)
+
+        def check(m):
+            return (m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
+                    and m.content.strip().lower() == "yes")
+
+        try:
+            await bot.wait_for("message", check=check, timeout=30)
+        except asyncio.TimeoutError:
+            return await ctx.reply("Cancelled.", mention_author=False)
+
+        async def notify():
+            try:
+                await ctx.author.send(f"Snapshot `{name}` restored in **{guild.name}**.")
+            except discord.Forbidden:
+                pass
+
+        await restore_template(guild, payload, notify)
+        return
+
+    if not guild.me.guild_permissions.view_audit_log:
+        return await ctx.reply(
+            "No snapshot saved and I can't read the audit log — give me **View Audit Log** and rerun.",
+            mention_author=False)
+
+    cutoff = discord.utils.utcnow() - datetime.timedelta(hours=24)
+    chans = await scan_audit(guild, discord.AuditLogAction.channel_delete, cutoff, guild.me.id)
+    roles = await scan_audit(guild, discord.AuditLogAction.role_delete, cutoff, guild.me.id)
+
+    if not chans and not roles:
+        return await ctx.reply(
+            "Nothing found. No snapshot saved, and no deletes by me with reason `deleteall` in the last 24h.",
+            mention_author=False)
+
+    await ctx.reply(
+        f"Audit log shows **{len(chans)}** channels and **{len(roles)}** roles deleted by me.\n"
+        "Names and types come back, but channel permissions can't be recovered from the audit log.\n"
+        "Type `yes` to rebuild.", mention_author=False)
+
+    def check(m):
+        return (m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
+                and m.content.strip().lower() == "yes")
+
+    try:
+        await bot.wait_for("message", check=check, timeout=30)
+    except asyncio.TimeoutError:
+        return await ctx.reply("Cancelled.", mention_author=False)
+
+    author = ctx.author
+    await ctx.reply("Rebuilding from the audit log…", mention_author=False)
+
+    async def progress(text):
+        try:
+            await author.send(text)
+        except discord.Forbidden:
+            pass
+
+    try:
+        added, skipped, role_count = await audit_rebuild(guild, progress)
+    except discord.Forbidden:
+        return await ctx.reply("I lost **View Audit Log** partway through.", mention_author=False)
+
+    try:
+        await author.send(
+            f"Rebuild done — **{added}** channels created, **{skipped}** already existed, "
+            f"**{role_count}** roles created.\n"
+            "Check category placements and permissions, then run `!saveall` so this can't happen again.")
+    except discord.Forbidden:
+        pass
+
+
+@bot.command(name="overridesetup")
+@commands.guild_only()
+async def overridesetup(ctx, mode: str = None):
+    guild = ctx.guild
+    if not is_admin(ctx.author, guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    me = guild.me
+    if not me.guild_permissions.manage_channels or not me.guild_permissions.manage_roles:
+        return await ctx.reply("I need **Manage Channels** and **Manage Roles**.", mention_author=False)
+
+    keep = (mode or "").lower() in ("keep", "edit")
+    total = sum(len(c) for _, _, c in SETUP_LAYOUT) + len(REWARD_CHANNELS) + 5
+    await ctx.reply(
+        f"⚠️ Full rebuild — `{len(SETUP_ROLES) + len(MILESTONES) + len(CORE_ROLES)}` roles, "
+        f"`{total}` channels across `{len(SETUP_LAYOUT) + 2}` categories.\n"
+        + ("Existing channels are **edited in place**."
+           if keep else
+           "Existing channels in those categories are **deleted and recreated** — message history there is lost. Use `!overridesetup keep` to preserve it.")
+        + "\nType `yes` within 30 seconds.", mention_author=False)
+
+    def check(m):
+        return (m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
+                and m.content.strip().lower() == "yes")
+
+    try:
+        await bot.wait_for("message", check=check, timeout=30)
+    except asyncio.TimeoutError:
+        return await ctx.reply("Cancelled.", mention_author=False)
+
+    author = ctx.author
+    await ctx.reply("Rebuilding everything…", mention_author=False)
+
+    report = {"roles": 0, "categories": 0, "channels": 0, "failed": 0}
+
+    for name, colour, hoist, mentionable in SETUP_ROLES:
+        try:
+            role = discord.utils.get(guild.roles, name=name)
+            if role is None:
+                await guild.create_role(name=name, colour=discord.Color(colour), hoist=hoist,
+                                        mentionable=mentionable, reason="overridesetup")
+                report["roles"] += 1
+            else:
+                await role.edit(colour=discord.Color(colour), hoist=hoist,
+                                mentionable=mentionable, reason="overridesetup")
+        except discord.HTTPException:
+            report["failed"] += 1
+        await asyncio.sleep(0.2)
+
+    for key, name, colour, perms in CORE_ROLES:
+        fallback = {"chef_role": CHEF_ROLE_ID, "buyers_role": BUYERS_ROLE_ID,
+                    "ordered_role": ORDERED_ROLE_ID, "locked_role": LOCKED_ROLE_ID}.get(key, 0)
+        try:
+            role = guild.get_role(role_id(guild, key, fallback))
+            if role is None:
+                role = await guild.create_role(name=name, colour=discord.Color(colour),
+                                               permissions=perms, reason="overridesetup")
+                report["roles"] += 1
+            else:
+                await role.edit(permissions=perms, reason="overridesetup")
+            gkey(guild.id, key, role.id)
+        except discord.HTTPException:
+            report["failed"] += 1
+        await asyncio.sleep(0.2)
+
+    chefs = chef_role(guild)
+    buyers = buyers_role(guild)
+    made = {}
+    for cat_name, cat_kind, chans in SETUP_LAYOUT:
+        try:
+            ow = setup_overwrites(guild, cat_kind, chefs, buyers, me)
+            cat = discord.utils.get(guild.categories, name=cat_name)
+            if cat is None:
+                cat = await guild.create_category(cat_name, overwrites=ow, reason="overridesetup")
+                report["categories"] += 1
+            else:
+                await cat.edit(overwrites=ow, reason="overridesetup")
+        except discord.HTTPException:
+            report["failed"] += 1
+            continue
+        await asyncio.sleep(0.3)
+
+        if not keep:
+            for old in list(cat.channels):
+                try:
+                    await old.delete(reason="overridesetup")
+                except discord.HTTPException:
+                    report["failed"] += 1
+                await asyncio.sleep(0.3)
+
+        for ch_name, ch_kind in chans:
+            try:
+                chow = setup_overwrites(guild, ch_kind, chefs, buyers, me)
+                existing = None if not keep else discord.utils.get(cat.channels, name=ch_name)
+                if existing:
+                    await existing.edit(overwrites=chow, reason="overridesetup")
+                    ch = existing
+                else:
+                    ch = await guild.create_text_channel(ch_name, category=cat, overwrites=chow,
+                                                         reason="overridesetup")
+                    report["channels"] += 1
+                made[ch_name] = ch
+            except discord.HTTPException:
+                report["failed"] += 1
+            await asyncio.sleep(0.35)
+
+    for key, name in (("order_channel", "order-here"), ("status_channel", "status"),
+                      ("chefs_channel", "chefs-on-duty"), ("announce_channel", "announcements"),
+                      ("verify_channel", "verify")):
+        if made.get(name):
+            gkey(guild.id, key, made[name].id)
+
+    everyone = guild.default_role
+    ro = {everyone: discord.PermissionOverwrite(view_channel=False)}
+
+    def merge(base):
+        d = dict(base)
+        if buyers:
+            d[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                    add_reactions=True)
+        if chefs:
+            d[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                   read_message_history=True, attach_files=True,
+                                                   manage_messages=True, add_reactions=True)
+        d[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                            manage_channels=True, manage_messages=True,
+                                            embed_links=True, attach_files=True)
+        return d
+
+    try:
+        await build_rewards(guild, ro, merge)
+    except discord.HTTPException:
+        report["failed"] += 1
+
+    await autosetup(ctx)
+
+    pay = made.get("payment-info")
+    if pay and not [m async for m in pay.history(limit=1)]:
+        try:
+            await pay.send(embed=build_payinfo(), file=logo())
+        except discord.HTTPException:
+            pass
+
+    for product in PRODUCTS:
+        seed_stock(product)
+
+    await seed_texts(guild, made, force=True)
+    await ensure_panels(guild)
+    await evaluate_chefs(guild)
+
+    try:
+        await author.send(
+            f"Rebuild finished in **{guild.name}**.\n"
+            f"Roles created: **{report['roles']}** · categories created: **{report['categories']}** · "
+            f"channels created: **{report['channels']}** · failures: **{report['failed']}**\n"
+            "Verify panel is posted. Run `!saveall` now.")
+    except discord.Forbidden:
+        pass
+
+
+@bot.command(name="templates")
+@commands.guild_only()
+async def templates_cmd(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    tpls = templates_all()
+    if not tpls:
+        return await ctx.reply("No templates saved. Run `!saveall` first.", mention_author=False)
+
+    e = base_embed("📦 SAVED TEMPLATES", "Restore one with `!setup <name>`.")
+    for name, data in sorted(tpls.items(), key=lambda kv: -kv[1].get("saved", 0)):
+        e.add_field(
+            name=name,
+            value=f"<t:{data.get('saved', 0)}:R> · `{len(data.get('roles', []))}` roles · "
+                  f"`{len(data.get('channels', []))}` channels",
+            inline=False)
+    e.set_footer(text=f"{BRAND} • templates")
+    await ctx.reply(embed=e, file=logo(), mention_author=False)
+
+
+@bot.command(name="deltemplate")
+@commands.guild_only()
+async def deltemplate(ctx, *, name: str):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+    if not template_get(name):
+        return await ctx.reply(f"No template called **{name}**.", mention_author=False)
+    template_del(name)
+    await ctx.reply(f"Deleted template **{name}**.", mention_author=False)
+
+
+@bot.command(name="seedtexts")
+@commands.guild_only()
+async def seedtexts(ctx, force: str = None):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    made = text_channels_of(ctx.guild)
+    if not made:
+        return await ctx.reply("None of the standard channels exist — run `!setup` first.",
+                               mention_author=False)
+
+    hard = (force or "").lower() in ("force", "over", "yes")
+    await ctx.reply(f"Posting copy into **{len(made)}** channel(s){' (overwriting)' if hard else ''}…",
+                    mention_author=False)
+    await seed_texts(ctx.guild, made, force=hard)
+    await ctx.reply("Done. Use `!seedtexts force` if any channel was skipped.", mention_author=False)
+
+
+@bot.command(name="reseed")
+@commands.guild_only()
+async def reseed(ctx):
+    if not is_admin(ctx.author, ctx.guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    made = text_channels_of(ctx.guild)
+    if not made:
+        return await ctx.reply("None of the standard channels exist — run `!setup` first.",
+                               mention_author=False)
+
+    await ctx.reply("Reposting all bot messages and panels…", mention_author=False)
+    await seed_texts(ctx.guild, made, force=True)
+    await ensure_panels(ctx.guild)
+    await ctx.reply("Done. Messages and panels reposted.", mention_author=False)
+
+
+# ---------------------------------------------------------------- auto cmds
+@bot.command(name="autosetup")
+@commands.guild_only()
+async def autosetup(ctx):
+    guild = ctx.guild
+    if not is_admin(ctx.author, guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    await ctx.reply("Building **AUTOMATED SYSTEM**…", mention_author=False)
+
+    everyone = guild.default_role
+    chefs = chef_role(guild)
+    buyers = buyers_role(guild)
+    ro = {everyone: discord.PermissionOverwrite(view_channel=False)}
+    staff = {}
+    if buyers:
+        staff[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                    add_reactions=True)
+    if chefs:
+        staff[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                   read_message_history=True, attach_files=True,
+                                                   manage_messages=True, add_reactions=True)
+
+    def merge(base):
+        d = dict(base)
+        d.update(staff)
+        d[guild.me] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                  manage_channels=True, manage_messages=True,
+                                                  embed_links=True, attach_files=True)
+        return d
+
+    cat = discord.utils.get(guild.categories, name=AUTO_CATEGORY)
+    if not cat:
+        cat = await guild.create_category(AUTO_CATEGORY, overwrites=merge({}), reason="auto system")
+    else:
+        await cat.edit(overwrites=merge({}), reason="auto system")
+
+    made = {}
+    for product, cfg in PRODUCTS.items():
+        ch = discord.utils.find(lambda c, n=cfg["channel"]: c.name == n and c.category == cat,
+                                guild.text_channels)
+        if not ch:
+            ch = await guild.create_text_channel(cfg["channel"], category=cat, overwrites=merge(ro),
+                                                 topic=f"{BRAND} • {cfg['label']} • ${cfg['price']:.2f}",
+                                                 reason="auto system")
+        else:
+            await ch.edit(overwrites=merge(ro), topic=f"{BRAND} • {cfg['label']} • ${cfg['price']:.2f}",
+                          reason="auto system")
+        made[product] = ch
+        gkey(guild.id, f"shop_{product}_channel", ch.id)
+        seed_stock(product)
+
+    pay = discord.utils.find(lambda c: c.name == AUTO_PAY_CHANNEL and c.category == cat, guild.text_channels)
+    if not pay:
+        pay = await guild.create_text_channel(AUTO_PAY_CHANNEL, category=cat, overwrites=merge(ro),
+                                              reason="auto system")
+    else:
+        await pay.edit(overwrites=merge(ro), reason="auto system")
+    gkey(guild.id, "auto_pay_channel", pay.id)
+
+    log = discord.utils.find(lambda c: c.name == AUTO_LOG_CHANNEL and c.category == cat, guild.text_channels)
+    if not log:
+        log = await guild.create_text_channel(AUTO_LOG_CHANNEL, category=cat,
+                                              overwrites=merge({everyone: discord.PermissionOverwrite(
+                                                  view_channel=False)}), reason="auto system")
+    gkey(guild.id, "auto_log_channel", log.id)
+
+    if not [m async for m in pay.history(limit=1)]:
+        await pay.send(embed=build_payinfo(), file=logo())
+    if not [m async for m in log.history(limit=1)]:
+        await log.send(embed=base_embed("🧾 CHECKOUT LOGS",
+                                        "Every auto purchase lands here with buyer, product, amount and note.\n"
+                                        "`!deny <note>` restocks an order if the money never landed."),
+                       file=logo())
+
+    posted = await refresh_all_shops(guild)
+
+    await ctx.send(
+        "Done.\n"
+        + "\n".join(f"{PRODUCTS[p]['emoji']} {made[p].mention} — panel {'posted' if posted[p] else '**FAILED**'} · "
+                    f"stock `{len(stock_all(p))}`" for p in PRODUCTS)
+        + f"\n{pay.mention} · {log.mention}",
+        delete_after=90)
+
+
+@bot.command(name="panelpost")
+@commands.guild_only()
+async def panelpost(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    posted = await refresh_all_shops(ctx.guild)
+    await ctx.reply("\n".join(f"{PRODUCTS[p]['emoji']} {'ok' if posted[p] else '**failed**'}" for p in PRODUCTS),
+                    mention_author=False)
+
+
+@bot.command(name="restocked")
+@commands.guild_only()
+async def restocked(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    await ctx.reply("Pick a product:", view=RestockView(), mention_author=False)
+
+
+@bot.command(name="seedstock")
+@commands.guild_only()
+async def seedstock(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    added = {p: seed_stock(p) for p in PRODUCTS}
+    await refresh_all_shops(ctx.guild)
+    await ctx.reply("Seeded: " + ", ".join(f"{p} +{n}" for p, n in added.items()), mention_author=False)
+
+
+@bot.command(name="stock")
+@commands.guild_only()
+async def stock_cmd(ctx):
+    lines = [f"{PRODUCTS[p]['emoji']} **{PRODUCTS[p]['label']}** — `{len(stock_all(p))}`"
+             for p in PRODUCTS]
+    await ctx.reply("\n".join(lines), mention_author=False)
+
+
+@bot.command(name="paid")
+@commands.guild_only()
+async def paid_cmd(ctx, note: str):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    order = order_get(note)
+    if not order:
+        return await ctx.reply("No such note.", mention_author=False)
+    if order["status"] != "awaiting":
+        return await ctx.reply(f"Already **{order['status']}**.", mention_author=False)
+    await fulfill(ctx.guild, note)
+    await ctx.reply(f"`{note}` delivered.", mention_author=False)
+
+
+@bot.command(name="deny")
+@commands.guild_only()
+async def deny_cmd(ctx, note: str):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    order = order_get(note)
+    if not order:
+        return await ctx.reply("No such note.", mention_author=False)
+    if order.get("line"):
+        stock_push_back(order["product"], order["line"])
+    order["status"] = "denied"
+    order_set(note, order)
+    await refresh_shop(ctx.guild, order["product"])
+    await ctx.reply(f"`{note}` voided and restocked.", mention_author=False)
+
+
+@bot.command(name="otp")
+async def otp_cmd(ctx, *, target: str = None):
+    if target:
+        status, data = await api_post("/getloginotp",
+                                      {"Service": "Doordash", "EmailorPhoneNumber": target})
+        for key in ("otp", "code", "login_otp", "token"):
+            if data.get(key):
+                return await ctx.reply(embed=base_embed("🔑 LOGIN CODE", f"**{data[key]}**\nfor `{target}`"),
+                                       file=logo(), mention_author=False)
+        return await ctx.reply(f"No code yet: `{json.dumps(data)[:300]}`", mention_author=False)
+
+    mine = purchases_of(ctx.author.id)
+    products = [p for p in PRODUCTS if any(x["product"] == p for x in mine)]
+    if not products:
+        return await ctx.reply("You haven't bought anything yet.", mention_author=False)
+
+    view = discord.ui.View(timeout=300)
+    view.add_item(OTPProductSelect(products))
+    await ctx.reply("Pick a service:", view=view, mention_author=False)
+
+
+# ---------------------------------------------------------------- rewards
+@bot.command(name="invites")
+@commands.guild_only()
+async def invites_cmd(ctx, member: discord.Member = None):
+    target = member or ctx.author
+    info = invites_of(ctx.guild.id, target.id)
+    count = len(info["invited"])
+    nxt = next(((n, d) for n, d, _ in MILESTONES if n > count), None)
+
+    e = base_embed(f"📨 {target.display_name}",
+                   f"**{count}** invite(s) tracked.\n"
+                   + (f"**{nxt[0] - count}** more → **{nxt[1]}**" if nxt else "**Max tier unlocked.**"))
+    if info["invited"]:
+        names = []
+        for uid in info["invited"][-10:]:
+            m = ctx.guild.get_member(int(uid))
+            names.append(m.display_name if m else f"`{uid}`")
+        e.add_field(name="Invited", value="\n".join(names), inline=False)
+    e.set_footer(text=f"{BRAND} • invites")
+    await ctx.reply(embed=e, file=logo(), mention_author=False)
+
+
+@bot.command(name="myinvite")
+@commands.guild_only()
+async def myinvite(ctx):
+    try:
+        inv = await personal_invite(ctx.guild, ctx.author)
+    except discord.Forbidden:
+        return await ctx.reply("I need **Manage Server** to make invite links.", mention_author=False)
+
+    info = invites_of(ctx.guild.id, ctx.author.id)
+    count = len(info["invited"])
+    nxt = next(((n, d) for n, d, _ in MILESTONES if n > count), None)
+
+    e = base_embed("🔗 YOUR INVITE LINK",
+                   f"`{inv.url}`\n\n**{count}** invite(s) tracked."
+                   + (f"\n**{nxt[0] - count}** more → **{nxt[1]}**" if nxt else "\n**Max tier unlocked.**"))
+    e.set_footer(text=f"{BRAND} • invite")
+    await ctx.reply(embed=e, file=logo(), mention_author=False)
+
+
+@bot.command(name="rewardsetup")
+@commands.guild_only()
+async def rewardsetup(ctx):
+    guild = ctx.guild
+    if not is_admin(ctx.author, guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    me = guild.me
+    if not me.guild_permissions.manage_channels:
+        return await ctx.reply("I need **Manage Channels** to build this.", mention_author=False)
+    if not me.guild_permissions.manage_guild:
+        return await ctx.reply("I need **Manage Server** so invite links can be created and tracked.",
+                               mention_author=False)
+
+    await ctx.reply("Building **REWARDS FOR BIGBACKS**…", mention_author=False)
+
+    everyone = guild.default_role
+    chefs = chef_role(guild)
+    buyers = buyers_role(guild)
+    ro = {everyone: discord.PermissionOverwrite(view_channel=False)}
+
+    def merge(base):
+        d = dict(base)
+        if buyers:
+            d[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                    add_reactions=True)
+        if chefs:
+            d[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                   read_message_history=True, attach_files=True,
+                                                   manage_messages=True, add_reactions=True)
+        d[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                            manage_channels=True, manage_messages=True,
+                                            embed_links=True, attach_files=True)
+        return d
+
+    made = await build_rewards(guild, ro, merge)
+
+    await ctx.send(
+        f"Done. Built **{REWARD_CATEGORY}** → {made['faq'].mention}, "
+        f"{made['rewards'].mention}, {made['invites'].mention}.\n"
+        f"{len(MILESTONES)} reward roles created. Tracker is live — run `!myinvite` to test a link.",
+        delete_after=60)
+
+
+@bot.command(name="inviteseed")
+@commands.guild_only()
+async def inviteseed(ctx, member: discord.Member, count: int = 10):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    d = load_data()
+    inv = d.setdefault("invites", {}).setdefault(str(ctx.guild.id), {})
+    entry = inv.setdefault(str(member.id), {"invited": []})
+    pool = [m for m in ctx.guild.members if not m.bot and m.id != member.id]
+    for m in pool[:count]:
+        if str(m.id) not in entry["invited"]:
+            entry["invited"].append(str(m.id))
+    entry["count"] = len(entry["invited"])
+    save_data(d)
+    await grant_milestones(ctx.guild, member, entry["count"])
+    await refresh_rewards(ctx.guild)
+    await ctx.reply(f"{member.display_name} → **{entry['count']}** invites.", mention_author=False)
+
+
+# ---------------------------------------------------------------- slash
+@bot.tree.command(name="vouch", description="Leave a vouch and earn XP")
+@app_commands.describe(message="What happened", stars="1 to 5", proof="Optional screenshot")
+async def vouch(itx: discord.Interaction, message: str = "", stars: app_commands.Range[int, 1, 5] = 5,
+                proof: discord.Attachment = None):
+    await itx.response.send_modal(VouchModal(message, str(stars), proof))
+
+
+@bot.tree.command(name="xp", description="Check your XP and level")
+async def xp_cmd(itx: discord.Interaction, member: discord.Member = None):
+    target = member or itx.user
+    xp = get_xp(target.id)
+    into, need = level_progress(xp)
+    filled = round(into / need * 12)
+    e = base_embed(f"⭐ {target.display_name}",
+                   f"**Level {level_of(xp)}**\n`{'█' * filled}{'░' * (12 - filled)}` {into}/{need}\n\n"
+                   f"**{xp:,} XP** total · {load_data().get('vouch_count', 0):,} vouches on record")
+    e.set_footer(text=f"{BRAND} • +25 XP per vouch")
+    await itx.response.send_message(embed=e, file=logo())
+
+
+# ---------------------------------------------------------------- setup
+async def build_default(guild, ctx):
+    chefs = chef_role(guild)
+    buyers = buyers_role(guild)
+    if not chefs:
+        await ctx.reply("Chef role not found. Check CHEF_ROLE_ID.", mention_author=False)
+        return
+
+    role_specs = [("Loyal Customer", 0xE8B33A), ("foodplug", 0x5865F2)]
+    for name, colour in role_specs:
+        r = discord.utils.get(guild.roles, name=name)
+        if not r:
+            await guild.create_role(name=name, colour=discord.Color(colour), hoist=True, mentionable=True)
+    await chefs.edit(permissions=CHEF_PERMS)
+
+    everyone = guild.default_role
+    hidden = {everyone: discord.PermissionOverwrite(view_channel=False)}
+    verify_ow = {everyone: discord.PermissionOverwrite(view_channel=True, send_messages=False,
+                                                       read_message_history=True)}
+    staff = {}
+    if buyers:
+        staff[buyers] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
+                                                    add_reactions=True)
+    staff[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                               read_message_history=True, attach_files=True,
+                                               manage_messages=True, add_reactions=True)
+
+    def merge(base):
+        d = dict(base)
+        d.update(staff)
+        d[guild.me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True)
+        return d
+
+    layout = [
+        ("✅ VERIFY", [("verify", verify_ow)]),
+        ("📌 START HERE", [("welcome", hidden), ("rules", hidden), ("announcements", hidden)]),
+        ("🍔 ORDER HERE", [("menu", hidden), ("status", hidden), ("order-here", hidden),
+                           ("how-to-order", hidden)]),
+        ("💬 COMMUNITY", [("general", hidden), ("vouches", hidden)]),
+        ("🎫 SUPPORT", [("chefs-on-duty", hidden), ("faq", hidden), ("support", hidden)]),
+    ]
+
+    made = {}
+    for cat_name, chans in layout:
+        cat = discord.utils.get(guild.categories, name=cat_name)
+        if not cat:
+            cat = await guild.create_category(cat_name, overwrites=merge({}))
+        for ch_name, over in chans:
+            matches = [c for c in guild.text_channels if c.name.casefold() == ch_name.casefold()]
+            if matches:
+                ch = matches[0]
+            else:
+                ch = await guild.create_text_channel(ch_name, category=cat, overwrites=merge(over))
+            made[ch_name] = ch
+
+    await ensure_ticket_category(guild)
+
+    await build_rewards(guild, hidden, merge)
+
+    gkey(guild.id, "order_channel", made["order-here"].id)
+    gkey(guild.id, "status_channel", made["status"].id)
+    gkey(guild.id, "chefs_channel", made["chefs-on-duty"].id)
+    gkey(guild.id, "announce_channel", made["announcements"].id)
+    gkey(guild.id, "verify_channel", made["verify"].id)
+    gkey(guild.id, "chef_role", chefs.id)
+    gkey(guild.id, "state", state_of(guild))
+
+    await seed_texts(guild, made)
+    await ensure_panels(guild)
+    await evaluate_chefs(guild)
+    await ctx.send(f"Done. Everything is locked behind verify. Panel: {made['order-here'].mention}",
+                   delete_after=30)
+
+
+@bot.command()
+@commands.guild_only()
+async def setup(ctx, *, name: str = None):
+    guild = ctx.guild
+    if not is_admin(ctx.author, guild):
+        return await ctx.reply("You need the setup role or Administrator.", mention_author=False)
+
+    me = guild.me
+    if not me.guild_permissions.manage_channels or not me.guild_permissions.manage_roles:
+        return await ctx.reply("I need **Manage Channels** and **Manage Roles**.", mention_author=False)
+
+    tpls = templates_all()
+
+    async def do_restore(chosen):
+        await ctx.reply(f"Restoring **{chosen}**…", mention_author=False)
+        await asyncio.sleep(1)
+
+        async def notify():
+            try:
+                await ctx.author.send(f"Template **{chosen}** restored in **{guild.name}**.")
+            except discord.Forbidden:
+                pass
+
+        await restore_template(guild, tpls[chosen], notify)
+
+    if name:
+        if name not in tpls:
+            listing = "\n".join(f"• **{n}**" for n in tpls) or "*none saved*"
+            return await ctx.reply(f"No template called **{name}**.\n\n{listing}", mention_author=False)
+        return await do_restore(name)
+
+    if not tpls:
+        await ctx.reply("No templates saved — building the default layout instead.", mention_author=False)
+        return await build_default(guild, ctx)
+
+    e = base_embed("📦 PICK A TEMPLATE",
+                   "Type the **exact name** of a template below within 90 seconds.\n"
+                   "Type `default` to build the stock layout instead.")
+    for tpl_name, data in sorted(tpls.items(), key=lambda kv: -kv[1].get("saved", 0)):
+        e.add_field(
+            name=tpl_name,
+            value=f"<t:{data.get('saved', 0)}:R> · `{len(data.get('roles', []))}` roles · "
+                  f"`{len(data.get('channels', []))}` channels",
+            inline=False)
+    e.set_footer(text=f"{BRAND} • setup")
+    await ctx.reply(embed=e, file=logo(), mention_author=False)
+
+    def check(m):
+        return m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
+
+    try:
+        msg = await bot.wait_for("message", check=check, timeout=90)
+    except asyncio.TimeoutError:
+        return await ctx.reply("Timed out — run `!setup` again.", mention_author=False)
+
+    picked = msg.content.strip()
+    if picked.lower() == "default":
+        return await build_default(guild, ctx)
+    if picked not in tpls:
+        listing = "\n".join(f"• **{n}**" for n in tpls)
+        return await ctx.reply(f"No template called **{picked}**.\n\n{listing}", mention_author=False)
+    await do_restore(picked)
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def panel(ctx):
+    await sync_panel(ctx.guild)
+    await ctx.reply("Panel updated.", mention_author=False)
+
+
+@bot.command()
+async def ping(ctx):
+    await ctx.reply(f"`{round(bot.latency * 1000)}ms`", mention_author=False)
+
+
+if __name__ == "__main__":
+    bot.run(TOKEN)
