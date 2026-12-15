@@ -2089,7 +2089,9 @@ class VouchModal(discord.ui.Modal, title=f"{BRAND} • New Vouch"):
         into, need = level_progress(xp)
         await itx.followup.send(
             f"Vouch #{number} posted. **+25 XP** — level {level_of(xp)} ({into}/{need}).", ephemeral=True)
-      class RestockModal(discord.ui.Modal):
+
+
+class RestockModal(discord.ui.Modal):
     body = discord.ui.TextInput(label="Paste lines — one per row", style=discord.TextStyle.paragraph,
                                 max_length=4000)
 
