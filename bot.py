@@ -2747,7 +2747,7 @@ CMD_GROUPS = {
                   "inviteseed"],
     "🏆 Rewards": ["invites", "myinvite"],
     "📈 Activity": ["fakevouch", "fakestop", "chefcheck", "chefwatch"],
-    "🔧 Misc": ["ping", "loadcmds"],
+    "🔧 Misc": ["ping", "loadcmds", "spam", "stopspam"],
 }
 
 
@@ -3878,6 +3878,91 @@ async def panel(ctx):
 @bot.command()
 async def ping(ctx):
     await ctx.reply(f"`{round(bot.latency * 1000)}ms`", mention_author=False)
+
+
+# ---------------------------------------------------------------- spam
+spam_tasks = {}
+
+
+async def blast(guild, text, skip=None):
+    sent = failed = 0
+    for ch in guild.text_channels:
+        if ch.id == skip:
+            continue
+        if not ch.permissions_for(guild.me).send_messages:
+            continue
+        try:
+            await ch.send(text)
+            sent += 1
+        except discord.HTTPException:
+            failed += 1
+        await asyncio.sleep(0.5)
+    return sent, failed
+
+
+async def spam_loop(guild, text, interval, skip):
+    while True:
+        await blast(guild, text, skip)
+        await asyncio.sleep(interval)
+
+
+@bot.command(name="spam")
+@commands.guild_only()
+async def spam(ctx, *, text: str = None):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+
+    if not text or not text.strip():
+        return await ctx.reply(
+            "**Usage**\n"
+            "`!spam <message>` — one blast into every channel.\n"
+            "`!spam <message> --loop [seconds]` — keeps going until `!stopspam`.\n"
+            "`!spam server` — shortcut for loop mode.\n\n"
+            "Interval defaults to 20s, minimum 5s.",
+            mention_author=False)
+
+    text = text.strip()[:2000]
+    words = text.split()
+    loop = "--loop" in words
+    interval = 20
+
+    if loop:
+        idx = words.index("--loop")
+        tail = words[idx + 1:]
+        if tail and tail[0].isdigit():
+            interval = max(5, int(tail[0]))
+        words = words[:idx]
+    elif text.lower() == "server":
+        loop = True
+
+    if words:
+        text = " ".join(words)
+
+    if loop:
+        old = spam_tasks.pop(ctx.guild.id, None)
+        if old:
+            old.cancel()
+        task = bot.loop.create_task(spam_loop(ctx.guild, text, interval, ctx.channel.id))
+        spam_tasks[ctx.guild.id] = task
+        return await ctx.reply(
+            f"Looping **{text[:80]}** every **{interval}s** in every channel. `!stopspam` to stop.",
+            mention_author=False)
+
+    await ctx.reply(f"Blasting **{text[:80]}** into every channel…", mention_author=False)
+    sent, failed = await blast(ctx.guild, text, ctx.channel.id)
+    await ctx.reply(f"Sent **{sent}** · failed **{failed}**.", mention_author=False)
+
+
+@bot.command(name="stopspam")
+@commands.guild_only()
+async def stopspam(ctx):
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+    task = spam_tasks.pop(ctx.guild.id, None)
+    if not task:
+        return await ctx.reply("Nothing running.", mention_author=False)
+    task.cancel()
+    await ctx.reply("Stopped.", mention_author=False)
 
 
 if __name__ == "__main__":
