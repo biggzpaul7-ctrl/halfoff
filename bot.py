@@ -48,6 +48,13 @@ LOCKED_ROLE_ID = 1576838712271306863
 
 ORDER_CATEGORY = "🍔 ORDER HERE"
 
+QUEUE_SECONDS = 40
+IDLE_SECONDS = 300
+ANSWER_SECONDS = 60
+SPIN_TICK = 2
+
+SPIN_FRAMES = ["✦", "✧", "⭐", "🌟", "💫", "✨", "💫", "🌟"]
+
 WELCOME_CHANNEL_ID = 1581665451224600686
 VOUCH_CHANNEL_ID = 0
 
@@ -276,6 +283,10 @@ def ticket_del(cid):
     d = load_data()
     d.get("tickets", {}).pop(str(cid), None)
     save_data(d)
+
+
+def tickets_all():
+    return load_data().get("tickets", {})
 
 
 def add_xp(uid, amount):
@@ -2200,6 +2211,289 @@ class OTPAccountSelect(discord.ui.Select):
         await itx.followup.send(embed=base_embed("🔑 LOGIN CODE", f"**{code}**\nfor `{email}`"), file=logo())
 
 
+# ---------------------------------------------------------------- ticket queue
+queue_state = {}
+
+
+def active_ticket_of(uid):
+    for cid, info in tickets_all().items():
+        if info.get("claimer") == uid:
+            ch = bot.get_channel(int(cid))
+            if ch:
+                return ch
+    return None
+
+
+def queue_embed(idx, remaining):
+    e = base_embed("⭐ CHEF QUEUE",
+                   f"{SPIN_FRAMES[idx % len(SPIN_FRAMES)]} **QUEUE OPEN**\n\n"
+                   f"First chef to join wins this ticket.\n"
+                   f"**Closes in {max(0, int(remaining))}s**")
+    e.set_footer(text=f"{BRAND} • queue")
+    return e
+
+
+def queue_closed_embed(text):
+    e = base_embed("⭐ CHEF QUEUE", text)
+    e.set_footer(text=f"{BRAND} • queue closed")
+    return e
+
+
+async def apply_ticket_perms(channel, owner, winner=None):
+    guild = channel.guild
+    chefs = chef_role(guild)
+    ow = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                              manage_channels=True, manage_messages=True,
+                                              embed_links=True, attach_files=True),
+    }
+    if owner:
+        ow[owner] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                attach_files=True, read_message_history=True)
+    if chefs:
+        ow[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=False,
+                                                read_message_history=True, attach_files=True,
+                                                manage_messages=True, manage_channels=True,
+                                                add_reactions=True)
+    if winner:
+        ow[winner] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                 attach_files=True, read_message_history=True,
+                                                 manage_messages=True)
+    try:
+        await channel.edit(overwrites=ow)
+    except discord.HTTPException as exc:
+        print("ticket perms failed", channel.id, repr(exc))
+
+
+async def cancel_queue_tasks(cid):
+    state = queue_state.pop(cid, None)
+    if not state:
+        return
+    for key in ("spin", "runner", "idle"):
+        task = state.get(key)
+        if task and not task.done():
+            task.cancel()
+
+
+class QueueSelect(discord.ui.Select):
+    def __init__(self, cid):
+        super().__init__(placeholder="Would you like to join the queue?",
+                         options=[discord.SelectOption(label="Join queue", emoji="🙋", value="join")])
+        self.cid = cid
+
+    async def callback(self, itx):
+        state = queue_state.get(self.cid)
+        if not state or not state.get("queue_open"):
+            return await itx.response.send_message("That queue is already closed.", ephemeral=True)
+        if not is_chef(itx.user, itx.guild):
+            return await itx.response.send_message("Chefs only.", ephemeral=True)
+        if state.get("winner"):
+            return await itx.response.send_message("Someone already won this queue.", ephemeral=True)
+
+        held = active_ticket_of(itx.user.id)
+        if held and held.id != self.cid:
+            return await itx.response.send_message(
+                f"You're already handling {held.mention} — `!giveup` there first.", ephemeral=True)
+
+        state["winner"] = itx.user.id
+        state["queue_open"] = False
+        await itx.response.send_message("You won the queue. Talk in the ticket.", ephemeral=True)
+
+
+class QueueView(discord.ui.View):
+    def __init__(self, cid):
+        super().__init__(timeout=QUEUE_SECONDS + 15)
+        self.add_item(QueueSelect(cid))
+
+
+async def spin_loop(channel, msg, state):
+    idx = 0
+    while True:
+        remaining = state["deadline"] - time.time()
+        if remaining <= 0 or state.get("winner"):
+            return
+        await asyncio.sleep(SPIN_TICK)
+        remaining = state["deadline"] - time.time()
+        if remaining <= 0 or state.get("winner"):
+            return
+        idx += 1
+        try:
+            await msg.edit(embed=queue_embed(idx, remaining))
+        except discord.HTTPException:
+            pass
+
+
+async def queue_runner(channel, state, msg, view):
+    try:
+        while time.time() < state["deadline"] and not state.get("winner"):
+            await asyncio.sleep(0.5)
+    except asyncio.CancelledError:
+        return
+
+    state["queue_open"] = False
+    view.stop()
+
+    if state.get("winner"):
+        try:
+            await msg.edit(embed=queue_closed_embed("**Queue closed — winner locked in.**"), view=None)
+        except discord.HTTPException:
+            pass
+        winner = channel.guild.get_member(state["winner"])
+        if winner is None:
+            return await remove_winner(channel, "*The winner left the server — new queue.*")
+        await assign_winner(channel, winner)
+        return
+
+    try:
+        await msg.edit(embed=queue_closed_embed("**Queue closed — no chef joined.**"), view=None)
+    except discord.HTTPException:
+        pass
+    await asyncio.sleep(3)
+    await start_queue(channel, note="*Nobody joined — queue reopened.*")
+
+
+async def start_queue(channel, note=None):
+    await cancel_queue_tasks(channel.id)
+
+    info = ticket_get(channel.id) or {}
+    info["claimer"] = None
+    info["queue_open"] = True
+    ticket_set(channel.id, info)
+
+    owner = channel.guild.get_member(info.get("owner"))
+    await apply_ticket_perms(channel, owner, None)
+
+    state = {"winner": None, "queue_open": True, "last_spoke": time.time(),
+             "deadline": time.time() + QUEUE_SECONDS, "spin": None, "runner": None, "idle": None}
+    queue_state[channel.id] = state
+
+    view = QueueView(channel.id)
+    try:
+        msg = await channel.send(content=note, embed=queue_embed(0, QUEUE_SECONDS), view=view)
+    except discord.HTTPException as exc:
+        print("queue post failed", channel.id, repr(exc))
+        return
+
+    state["spin"] = bot.loop.create_task(spin_loop(channel, msg, state))
+    state["runner"] = bot.loop.create_task(queue_runner(channel, state, msg, view))
+
+
+async def assign_winner(channel, winner):
+    info = ticket_get(channel.id) or {}
+    info["claimer"] = winner.id
+    info["queue_open"] = False
+    ticket_set(channel.id, info)
+
+    owner = channel.guild.get_member(info.get("owner"))
+    await apply_ticket_perms(channel, owner, winner)
+
+    state = queue_state.get(channel.id)
+    if state is None:
+        state = {"winner": None, "queue_open": False, "last_spoke": time.time(),
+                 "deadline": time.time(), "spin": None, "runner": None, "idle": None}
+        queue_state[channel.id] = state
+
+    state["winner"] = winner.id
+    state["last_spoke"] = time.time()
+
+    if owner:
+        await channel.send(f"{owner.mention} you'll be assisted by {winner.mention}")
+    else:
+        await channel.send(f"You'll be assisted by {winner.mention}")
+
+    idle = state.get("idle")
+    if idle and not idle.done():
+        idle.cancel()
+    state["idle"] = bot.loop.create_task(idle_watch(channel, winner.id))
+
+
+async def remove_winner(channel, note=None):
+    info = ticket_get(channel.id) or {}
+    info["claimer"] = None
+    ticket_set(channel.id, info)
+
+    state = queue_state.get(channel.id)
+    if state:
+        idle = state.get("idle")
+        if idle and not idle.done():
+            idle.cancel()
+        state["idle"] = None
+
+    if note:
+        try:
+            await channel.send(note)
+        except discord.HTTPException:
+            pass
+
+    await start_queue(channel)
+
+
+class ChefHereView(discord.ui.View):
+    def __init__(self, fut, winner_id):
+        super().__init__(timeout=ANSWER_SECONDS + 10)
+        self.fut = fut
+        self.winner_id = winner_id
+
+    async def _answer(self, itx, value):
+        if itx.user.id != self.winner_id and not itx.user.guild_permissions.administrator:
+            return await itx.response.send_message("Only the chef holding this ticket can answer.",
+                                                   ephemeral=True)
+        if not self.fut.done():
+            self.fut.set_result(value)
+        for child in self.children:
+            child.disabled = True
+        await itx.response.edit_message(view=self)
+
+    @discord.ui.button(label="Yes", emoji="✅", style=discord.ButtonStyle.success)
+    async def yes(self, itx, button):
+        await self._answer(itx, "yes")
+
+    @discord.ui.button(label="No", emoji="❌", style=discord.ButtonStyle.danger)
+    async def no(self, itx, button):
+        await self._answer(itx, "no")
+
+
+async def idle_watch(channel, uid):
+    try:
+        while True:
+            await asyncio.sleep(IDLE_SECONDS)
+
+            state = queue_state.get(channel.id)
+            if not state or state.get("winner") != uid:
+                return
+            if time.time() - state.get("last_spoke", 0) < IDLE_SECONDS:
+                continue
+
+            fut = bot.loop.create_future()
+            view = ChefHereView(fut, uid)
+            try:
+                await channel.send(f"**is chef here** <@{uid}>?", view=view)
+            except discord.HTTPException:
+                return
+
+            try:
+                answer = await asyncio.wait_for(fut, timeout=ANSWER_SECONDS)
+            except asyncio.TimeoutError:
+                answer = "timeout"
+
+            state = queue_state.get(channel.id)
+            if not state or state.get("winner") != uid:
+                return
+
+            if answer == "yes":
+                state["last_spoke"] = time.time()
+                continue
+
+            if answer == "no":
+                await remove_winner(channel, f"*<@{uid}> stepped off — new queue.*")
+            else:
+                await remove_winner(channel, f"*No answer from <@{uid}> — removed, new queue.*")
+            return
+    except asyncio.CancelledError:
+        return
+
+
 # ---------------------------------------------------------------- tickets
 async def ensure_ticket_category(guild):
     everyone = guild.default_role
@@ -2237,14 +2531,15 @@ async def open_ticket(itx, title, fields):
                                               embed_links=True, attach_files=True),
     }
     if chefs:
-        overwrites[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                        attach_files=True, read_message_history=True,
-                                                        manage_messages=True, manage_channels=True)
+        overwrites[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=False,
+                                                        read_message_history=True, attach_files=True,
+                                                        manage_messages=True, manage_channels=True,
+                                                        add_reactions=True)
 
     ch = await guild.create_text_channel(
         name=f"{member.name}-inline"[:95], category=cat, overwrites=overwrites,
         topic=f"order for {member} ({member.id})")
-    ticket_set(ch.id, {"owner": member.id, "claimer": None})
+    ticket_set(ch.id, {"owner": member.id, "claimer": None, "queue_open": True})
 
     e = base_embed(title, f"**Customer:** {member.mention}")
     for name, value in fields:
@@ -2253,6 +2548,7 @@ async def open_ticket(itx, title, fields):
     e.set_footer(text=f"{BRAND} • {title}")
 
     await ch.send(content=chefs.mention if chefs else None, embed=e, file=logo())
+    await start_queue(ch)
     return ch
 
 
@@ -2331,6 +2627,8 @@ class Munchies(commands.Bot):
     async def close(self):
         if self.chef_watch:
             self.chef_watch.cancel()
+        for cid in list(queue_state.keys()):
+            await cancel_queue_tasks(cid)
         if self.web:
             await self.web.cleanup()
         if self.api:
@@ -2356,6 +2654,23 @@ class Munchies(commands.Bot):
             await refresh_rewards(guild)
             await refresh_all_shops(guild)
             await evaluate_chefs(guild)
+
+            for cid, info in tickets_all().items():
+                ch = guild.get_channel(int(cid))
+                if not ch:
+                    continue
+                if info.get("queue_open") and not info.get("claimer"):
+                    bot.loop.create_task(start_queue(ch, note="*Queue resumed.*"))
+                elif info.get("claimer"):
+                    winner = guild.get_member(info["claimer"])
+                    owner = guild.get_member(info.get("owner"))
+                    await apply_ticket_perms(ch, owner, winner)
+                    st = queue_state.setdefault(ch.id, {
+                        "winner": None, "queue_open": False, "last_spoke": time.time(),
+                        "deadline": time.time(), "spin": None, "runner": None, "idle": None})
+                    st["winner"] = winner.id if winner else None
+                    if winner:
+                        st["idle"] = bot.loop.create_task(idle_watch(ch, winner.id))
 
         if not self.chef_watch or self.chef_watch.done():
             self.chef_watch = self.loop.create_task(chef_watch_loop())
@@ -2454,6 +2769,17 @@ async def remove_duplicate_replies(message):
                 await m.delete()
     except discord.NotFound:
         pass
+
+
+@bot.listen("on_message")
+async def ticket_activity(message):
+    if not message.guild or message.author.bot:
+        return
+    state = queue_state.get(message.channel.id)
+    if not state:
+        return
+    if state.get("winner") == message.author.id:
+        state["last_spoke"] = time.time()
 
 
 @bot.listen("on_message")
@@ -2589,7 +2915,7 @@ async def openshop(ctx):
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
     if is_ticket(ctx):
-        return await ctx.reply("You're in a ticket — use `!claim`, `!inroute`, `!refund` or `!close`.",
+        return await ctx.reply("You're in a ticket — use `!giveup`, `!inroute`, `!refund` or `!close`.",
                                mention_author=False)
     await set_state(ctx, "open")
 
@@ -2753,7 +3079,7 @@ async def pullcount(ctx):
 
 # ---------------------------------------------------------------- command index
 CMD_GROUPS = {
-    "🎫 Tickets": ["claim", "inroute", "refund", "close", "fixtickets"],
+    "🎫 Tickets": ["claim", "giveup", "inroute", "refund", "close", "fixtickets", "queue"],
     "🛒 Shop & Status": ["openshop", "closeshop", "maintenance", "online", "offline",
                          "stock", "restocked", "seedstock", "paid", "deny", "panelpost",
                          "otp", "menu", "pricing", "howtoorder", "orderhere"],
@@ -2914,23 +3240,59 @@ async def claim(ctx):
 
     info = ticket_get(ctx.channel.id) or {"owner": ctx.author.id}
     if info.get("claimer") == ctx.author.id:
-        return await ctx.reply("You already claimed this one.", mention_author=False)
+        return await ctx.reply("You already hold this ticket.", mention_author=False)
     if info.get("claimer"):
-        return await ctx.reply(f"Already claimed by <@{info['claimer']}>.", mention_author=False)
+        return await ctx.reply(f"Already held by <@{info['claimer']}>.", mention_author=False)
 
-    info["claimer"] = ctx.author.id
-    ticket_set(ctx.channel.id, info)
+    held = active_ticket_of(ctx.author.id)
+    if held and held.id != ctx.channel.id:
+        return await ctx.reply(f"You're already handling {held.mention} — `!giveup` there first.",
+                               mention_author=False)
 
-    buyers = buyers_role(ctx.guild)
-    if buyers:
-        await ctx.channel.set_permissions(buyers, overwrite=None)
-    chefs = chef_role(ctx.guild)
-    if chefs:
-        await ctx.channel.set_permissions(chefs, send_messages=False, view_channel=True,
-                                          read_message_history=True, attach_files=True)
-    await ctx.channel.set_permissions(ctx.author, send_messages=True, view_channel=True,
-                                      read_message_history=True, attach_files=True, manage_messages=True)
-    await ctx.reply(f"**{ctx.author.display_name}** has claimed the ticket!", mention_author=False)
+    state = queue_state.get(ctx.channel.id)
+    if state and state.get("queue_open"):
+        state["queue_open"] = False
+        state["winner"] = ctx.author.id
+        return await ctx.reply("You took the ticket before the queue closed.", mention_author=False)
+
+    await assign_winner(ctx.channel, ctx.author)
+    await ctx.reply("Ticket is yours.", mention_author=False)
+
+
+@bot.command(name="queue")
+@commands.guild_only()
+async def queue_cmd(ctx):
+    if not is_ticket(ctx):
+        return await ctx.reply("This isn't a ticket.", mention_author=False)
+    if not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+
+    info = ticket_get(ctx.channel.id) or {}
+    if info.get("claimer"):
+        return await ctx.reply(f"<@{info['claimer']}> already holds this one. `!giveup` to reopen.",
+                               mention_author=False)
+
+    state = queue_state.get(ctx.channel.id)
+    if state and state.get("queue_open"):
+        return await ctx.reply("Queue is already running.", mention_author=False)
+
+    await start_queue(ctx.channel, note="*Queue reopened manually.*")
+    await ctx.reply("Queue restarted.", mention_author=False)
+
+
+@bot.command(name="giveup")
+async def giveup(ctx):
+    if not is_ticket(ctx):
+        return await ctx.reply("This isn't a ticket.", mention_author=False)
+
+    info = ticket_get(ctx.channel.id) or {}
+    if info.get("claimer") != ctx.author.id:
+        return await ctx.reply("Only the chef holding this ticket can give it up.", mention_author=False)
+
+    await remove_winner(
+        ctx.channel,
+        f"**{ctx.author.display_name} gave up.** did he even try? no tf he didn't. new queue.")
+    await ctx.reply("You're off the ticket.", mention_author=False)
 
 
 @bot.command(name="inroute", aliases=["done"])
@@ -2981,7 +3343,9 @@ async def close_cmd(ctx):
         return await ctx.reply(problem, mention_author=False)
     if not is_chef(ctx.author, ctx.guild):
         return await ctx.reply("Chefs only.", mention_author=False)
+
     ticket_del(ctx.channel.id)
+    await cancel_queue_tasks(ctx.channel.id)
     await ctx.reply("Closing ticket in 5 seconds…", mention_author=False)
     await asyncio.sleep(5)
     await ctx.channel.delete()
@@ -3010,33 +3374,15 @@ async def fixtickets(ctx):
     if not cat:
         return await ctx.reply("No TICKETS category here.", mention_author=False)
 
-    chefs = chef_role(ctx.guild)
     fixed = 0
     for ch in list(cat.text_channels):
         info = ticket_get(ch.id)
         if not info:
             continue
         owner = ctx.guild.get_member(info.get("owner"))
-        ow = {
-            ctx.guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            ctx.guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                      manage_channels=True, manage_messages=True,
-                                                      embed_links=True, attach_files=True),
-        }
-        if owner:
-            ow[owner] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                    attach_files=True, read_message_history=True,
-                                                    manage_messages=bool(info.get("claimer")))
-        if chefs:
-            ow[chefs] = discord.PermissionOverwrite(view_channel=True,
-                                                    send_messages=not info.get("claimer"),
-                                                    read_message_history=True, attach_files=True,
-                                                    manage_messages=True, manage_channels=True)
-        try:
-            await ch.edit(overwrites=ow)
-            fixed += 1
-        except discord.HTTPException as exc:
-            print("ticket fix failed", ch.id, repr(exc))
+        winner = ctx.guild.get_member(info.get("claimer")) if info.get("claimer") else None
+        await apply_ticket_perms(ch, owner, winner)
+        fixed += 1
         await asyncio.sleep(0.3)
     await ctx.reply(f"Re-locked **{fixed}** ticket(s).", mention_author=False)
 
