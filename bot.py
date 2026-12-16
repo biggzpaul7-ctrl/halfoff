@@ -46,6 +46,8 @@ ORDERED_ROLE_ID = 1582191419932545165     # buyer
 ADMIN_ROLE_ID = 1576840404513595534
 LOCKED_ROLE_ID = 1576838712271306863
 
+ORDER_CATEGORY = "🍔 ORDER HERE"
+
 WELCOME_CHANNEL_ID = 1581665451224600686
 VOUCH_CHANNEL_ID = 0
 
@@ -896,15 +898,26 @@ def payout(total):
 
 
 def chef_role(guild):
-    return guild.get_role(role_id(guild, "chef_role", CHEF_ROLE_ID))
+    role = guild.get_role(role_id(guild, "chef_role", CHEF_ROLE_ID))
+    if role is None:
+        role = guild.get_role(CHEF_ROLE_ID)
+    if role is None:
+        role = discord.utils.get(guild.roles, name="Chef")
+    return role
 
 
 def buyers_role(guild):
-    return guild.get_role(role_id(guild, "buyers_role", BUYERS_ROLE_ID))
+    role = guild.get_role(role_id(guild, "buyers_role", BUYERS_ROLE_ID))
+    if role is None:
+        role = guild.get_role(BUYERS_ROLE_ID)
+    return role
 
 
 def ordered_role(guild):
-    return guild.get_role(role_id(guild, "ordered_role", ORDERED_ROLE_ID))
+    role = guild.get_role(role_id(guild, "ordered_role", ORDERED_ROLE_ID))
+    if role is None:
+        role = guild.get_role(ORDERED_ROLE_ID)
+    return role
 
 
 def admin_role_id(guild):
@@ -912,7 +925,10 @@ def admin_role_id(guild):
 
 
 def locked_role_id(guild):
-    return role_id(guild, "locked_role", LOCKED_ROLE_ID)
+    rid = role_id(guild, "locked_role", LOCKED_ROLE_ID)
+    if guild.get_role(rid) is None and guild.get_role(LOCKED_ROLE_ID):
+        return LOCKED_ROLE_ID
+    return rid
 
 
 def is_admin(member, guild):
@@ -2740,7 +2756,7 @@ CMD_GROUPS = {
     "🎫 Tickets": ["claim", "inroute", "refund", "close", "fixtickets"],
     "🛒 Shop & Status": ["openshop", "closeshop", "maintenance", "online", "offline",
                          "stock", "restocked", "seedstock", "paid", "deny", "panelpost",
-                         "otp", "menu", "pricing", "howtoorder"],
+                         "otp", "menu", "pricing", "howtoorder", "orderhere"],
     "✅ Verify & Pull": ["verify", "pullbot", "pullcount", "roleids"],
     "🏗️ Setup": ["setup", "overridesetup", "autosetup", "saveall", "deleteall", "restore",
                   "templates", "deltemplate", "seedtexts", "reseed", "panel", "rewardsetup",
@@ -2876,9 +2892,9 @@ def ticket_guard(ctx):
     if not is_ticket(ctx):
         return "This isn't a ticket."
     info = ticket_get(ctx.channel.id)
-    if info and info.get("claimer") and info["claimer"] != ctx.author.id \
-            and not ctx.author.guild_permissions.administrator:
-        return f"Claimed by <@{info['claimer']}>."
+    if info and info.get("claimer") and info["claimer"] != ctx.author.id:
+        if not is_chef(ctx.author, ctx.guild):
+            return f"Claimed by <@{info['claimer']}>."
     return None
 
 
@@ -3873,6 +3889,55 @@ async def setup(ctx, *, name: str = None):
 async def panel(ctx):
     await sync_panel(ctx.guild)
     await ctx.reply("Panel updated.", mention_author=False)
+
+
+@bot.command(name="orderhere")
+@commands.guild_only()
+async def orderhere(ctx):
+    if not is_admin(ctx.author, ctx.guild) and not is_chef(ctx.author, ctx.guild):
+        return await ctx.reply("Chefs only.", mention_author=False)
+
+    guild = ctx.guild
+    if not guild.me.guild_permissions.manage_channels:
+        return await ctx.reply("I need **Manage Channels** to rebuild this.", mention_author=False)
+
+    chefs = chef_role(guild)
+    buyers = buyers_role(guild)
+    me = guild.me
+    ow = setup_overwrites(guild, "ro", chefs, buyers, me)
+
+    cat = discord.utils.get(guild.categories, name=ORDER_CATEGORY)
+    if cat is None:
+        cat = discord.utils.get(guild.categories, name="ORDER HERE")
+    if cat is None:
+        cat = await guild.create_category(ORDER_CATEGORY, overwrites=ow, reason="orderhere")
+    else:
+        await cat.edit(name=ORDER_CATEGORY, overwrites=ow, reason="orderhere")
+
+    ch = discord.utils.get(cat.text_channels, name="order-here") \
+        or discord.utils.get(guild.text_channels, name="order-here")
+    if ch is None:
+        ch = await guild.create_text_channel("order-here", category=cat, overwrites=ow,
+                                             topic=f"{BRAND} • order here", reason="orderhere")
+    else:
+        await ch.edit(category=cat, overwrites=ow, topic=f"{BRAND} • order here", reason="orderhere")
+
+    gkey(guild.id, "order_channel", ch.id)
+
+    for name in ("menu", "status", "how-to-order"):
+        sub = discord.utils.get(guild.text_channels, name=name)
+        if sub is None:
+            sub = await guild.create_text_channel(name, category=cat, overwrites=ow,
+                                                 topic=f"{BRAND} • {name}", reason="orderhere")
+        elif sub.category != cat:
+            await sub.edit(category=cat, overwrites=ow, reason="orderhere")
+
+    await sync_panel(guild)
+    await refresh_boards(guild)
+    await evaluate_chefs(guild)
+    await ctx.reply(f"{ch.mention} is back with the order panel. "
+                    f"Direct Order, Uber Eats, Check Price, Menu and Pricing all live again.",
+                    mention_author=False)
 
 
 @bot.command()
