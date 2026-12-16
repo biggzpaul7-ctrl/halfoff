@@ -41,6 +41,7 @@ LOGO = "munchies.png"
 DATA = pathlib.Path("data.json")
 
 CHEF_ROLE_ID = 1582191416732418140        # chef
+CHEF_ROLE_NAME = "chef"
 BUYERS_ROLE_ID = 1582191422214504589      # foodplug
 ORDERED_ROLE_ID = 1582191419932545165     # buyer
 ADMIN_ROLE_ID = 1576840404513595534
@@ -114,9 +115,9 @@ CHEF_PERMS = discord.Permissions(
     manage_threads=True, add_reactions=True, use_external_emojis=True)
 
 CORE_ROLES = (
-    ("chef_role", "Chef", 0xB71C1C, CHEF_PERMS),
+    ("chef_role", "chef", 0xB71C1C, CHEF_PERMS),
     ("buyers_role", "foodplug", 0x3BA55D, discord.Permissions.none()),
-    ("ordered_role", "Ordered", 0xE8B33A, discord.Permissions.none()),
+    ("ordered_role", "buyer", 0xE8B33A, discord.Permissions.none()),
     ("locked_role", "Locked", 0x808080, discord.Permissions.none()),
 )
 
@@ -313,8 +314,7 @@ def level_of(xp):
 
 
 def level_progress(xp):
-    into = xp % 250
-    return into, 250
+    return xp % 250, 250
 
 
 def invites_all(gid):
@@ -909,23 +909,28 @@ def payout(total):
 
 
 def chef_role(guild):
-    role = guild.get_role(role_id(guild, "chef_role", CHEF_ROLE_ID))
+    """Resolve the chef role: name first, then hard ID, then stored ID."""
+    role = discord.utils.get(guild.roles, name=CHEF_ROLE_NAME)
     if role is None:
         role = guild.get_role(CHEF_ROLE_ID)
     if role is None:
-        role = discord.utils.get(guild.roles, name="Chef")
+        stored = gkey(guild.id, "chef_role")
+        if stored:
+            role = guild.get_role(int(stored))
+    if role is not None and str(gkey(guild.id, "chef_role")) != str(role.id):
+        gkey(guild.id, "chef_role", role.id)
     return role
 
 
 def buyers_role(guild):
-    role = guild.get_role(role_id(guild, "buyers_role", BUYERS_ROLE_ID))
+    role = discord.utils.get(guild.roles, name="foodplug")
     if role is None:
         role = guild.get_role(BUYERS_ROLE_ID)
     return role
 
 
 def ordered_role(guild):
-    role = guild.get_role(role_id(guild, "ordered_role", ORDERED_ROLE_ID))
+    role = discord.utils.get(guild.roles, name="buyer")
     if role is None:
         role = guild.get_role(ORDERED_ROLE_ID)
     return role
@@ -1865,7 +1870,7 @@ class SalesTicketButton(discord.ui.Button):
             ("Product", cfg["label"]),
             ("Price", f"${cfg['price']:,.2f}"),
             ("Stock", str(len(stock_all(self.product))))])
-        await itx.response.send_message(f"Ticket opened → {ch.mention}.", ephemeral=True)
+        await itx.response.send_message(f"Ticket opened → <#{ch.id}>.", ephemeral=True)
 
 
 class ShopView(discord.ui.View):
@@ -2034,7 +2039,7 @@ class DirectModal(discord.ui.Modal, title=f"{BRAND} • Direct Order"):
             ("Additional notes", self.notes.value or "—"),
             ("Checkout", f"${total:,.2f}"),
             ("You pay", f"**${payout(total):,.2f}**")])
-        await itx.followup.send(f"Order opened → {ch.mention}. Drop your cart screenshot and any files in there.", ephemeral=True)
+        await itx.followup.send(f"Order opened → <#{ch.id}>. Drop your cart screenshot and any files in there.", ephemeral=True)
 
 
 class UberModal(discord.ui.Modal, title=f"{BRAND} • Uber Eats Order"):
@@ -2055,7 +2060,7 @@ class UberModal(discord.ui.Modal, title=f"{BRAND} • Uber Eats Order"):
             ("Checkout", f"${total:,.2f}"),
             ("You pay", f"**${payout(total):,.2f}**"),
             ("Payment method", self.pay.value)])
-        await itx.followup.send(f"Order opened → {ch.mention}. Drop your cart screenshot in there.", ephemeral=True)
+        await itx.followup.send(f"Order opened → <#{ch.id}>. Drop your cart screenshot in there.", ephemeral=True)
 
 
 class PriceModal(discord.ui.Modal, title=f"{BRAND} • Check Price"):
@@ -2505,9 +2510,10 @@ async def ensure_ticket_category(guild):
     }
     chefs = chef_role(guild)
     if chefs:
-        ow[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+        ow[chefs] = discord.PermissionOverwrite(view_channel=True, send_messages=False,
                                                 read_message_history=True, attach_files=True,
-                                                manage_messages=True, manage_channels=True)
+                                                manage_messages=True, manage_channels=True,
+                                                add_reactions=True)
 
     cat = discord.utils.get(guild.categories, name="TICKETS")
     if cat is None:
@@ -2521,6 +2527,12 @@ async def open_ticket(itx, title, fields):
     guild, member = itx.guild, itx.user
     cat = await ensure_ticket_category(guild)
     chefs = chef_role(guild)
+
+    if chefs and not chefs.mentionable:
+        try:
+            await chefs.edit(mentionable=True, reason="ticket ping")
+        except discord.HTTPException:
+            pass
 
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -2547,7 +2559,9 @@ async def open_ticket(itx, title, fields):
     e.add_field(name="Files", value="Send your cart screenshot / files here.", inline=False)
     e.set_footer(text=f"{BRAND} • {title}")
 
-    await ch.send(content=chefs.mention if chefs else None, embed=e, file=logo())
+    ping = f"<@&{chefs.id}>" if chefs else None
+    await ch.send(content=ping, embed=e, file=logo(),
+                  allowed_mentions=discord.AllowedMentions(roles=True, users=True))
     await start_queue(ch)
     return ch
 
@@ -2958,12 +2972,11 @@ async def chefcheck(ctx):
     role = chef_role(ctx.guild)
     members = chef_members(ctx.guild)
     shown = available_chefs(ctx.guild)
-    presence_on = bot.intents.presences
 
     lines = [
-        f"Chef role found: **{role.name if role else 'NO'}**",
+        f"Chef role resolved: **{role.name if role else 'NONE'}** (`{role.id if role else '—'}`)",
+        f"Stored key: `{gkey(ctx.guild.id, 'chef_role') or 'empty'}`",
         f"You have it: **{'yes' if role in ctx.author.roles else 'NO'}**",
-        f"Presence intent: **{'on' if presence_on else 'OFF'}**",
         f"Chef-role members: **{len(members)}**",
         f"Listed right now: **{len(shown)}** (state: **{state_of(ctx.guild)}**)",
         "",
