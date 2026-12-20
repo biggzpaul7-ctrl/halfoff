@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Food server bot - one-file build.
-Commands: !setup !openshop !closeshop !shopdown !done !close !vouch !invite !invites !account !duty
+Commands: !setup !openshop !closeshop !shopdown !done !close !vouch !invite !invites !account !duty !groceries
 Deploy target: render.com (Background Worker, or Web Service with PORT set)
 """
 
@@ -103,6 +103,7 @@ STATUS = {
 DEFAULT_DB = {
     "channels": {}, "roles": {}, "status": "closed",
     "order_msg": None, "status_msg": None, "duty_msg": None,
+    "grocery_msg": None, "grocery_chan": None,
     "tickets": {}, "vouches": {}, "vouch_total": 235, "vouch_seq": 235,
     "receipt": 89940, "invites": {}, "invite_map": {},
     "done": {},
@@ -280,10 +281,22 @@ async def refresh_duty(guild):
     except Exception as exc:
         print(f"[duty panel] {exc!r}")
 
+async def refresh_grocery_panel(guild):
+    try:
+        mid = bot.db.get("grocery_msg")
+        ch = guild.get_channel(bot.db.get("grocery_chan") or 0)
+        if not mid or ch is None:
+            return
+        view = grocery_view(guild)
+        await edit_or_send(ch, "grocery_msg", embed=grocery_embed(guild), view=view)
+    except Exception as exc:
+        print(f"[grocery panel] {exc!r}")
+
 async def refresh_all(guild):
     await refresh_order_panel(guild)
     await refresh_status_panel(guild)
     await refresh_duty(guild)
+    await refresh_grocery_panel(guild)
 
 async def set_status(guild, state):
     if state not in STATUS:
@@ -354,6 +367,7 @@ class GrubBot(commands.Bot):
         self.add_view(OrderView(self))
         self.add_view(TicketView(self))
         self.add_view(VouchView(self))
+        self.add_view(GroceryView(self))
         if GUILD_ID:
             with contextlib.suppress(Exception):
                 await self.tree.sync(guild=discord.Object(id=GUILD_ID))
@@ -428,17 +442,34 @@ class GroceryModal(discord.ui.Modal):
 
 
 class GroceryView(discord.ui.View):
+    """Persistent delivery/pickup pair, reused by the button and !groceries."""
     def __init__(self, botref):
-        super().__init__(timeout=180)
+        super().__init__(timeout=None)
         self.bot = botref
 
-    @discord.ui.button(label="Delivery", emoji="🚚", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Delivery", emoji="🚚", style=discord.ButtonStyle.success,
+                       custom_id="grub:groc_del", row=0)
     async def delivery(self, itx: discord.Interaction, _):
+        if not order_open(itx.guild):
+            return await itx.response.send_message(
+                "Orders are closed right now — wait for 🟢 and a chef on the board.", ephemeral=True)
         await itx.response.send_modal(GroceryModal("delivery"))
 
-    @discord.ui.button(label="Pickup", emoji="🛍", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Pickup", emoji="🛍", style=discord.ButtonStyle.primary,
+                       custom_id="grub:groc_pick", row=0)
     async def pickup(self, itx: discord.Interaction, _):
+        if not order_open(itx.guild):
+            return await itx.response.send_message(
+                "Orders are closed right now — wait for 🟢 and a chef on the board.", ephemeral=True)
         await itx.response.send_modal(GroceryModal("pickup"))
+
+
+def grocery_view(guild):
+    view = GroceryView(bot)
+    allowed = order_open(guild)
+    for item in view.children:
+        item.disabled = not allowed
+    return view
 
 
 class PriceModal(discord.ui.Modal, title="Check Price"):
@@ -492,13 +523,8 @@ class OrderView(discord.ui.View):
         if not order_open(itx.guild):
             return await itx.response.send_message(
                 "Orders are closed right now — wait for 🟢 and a chef on the board.", ephemeral=True)
-        body = "**Eligible stores**\nPickup or delivery at any of these:\n\n" + \
-               "\n".join(f"• {s}" for s in GROCERY_STORES)
-        body += (f"\n\n💲 {GROCERY_PCT}% off · ${GROCERY_MIN:.0f}.00 minimum\n"
-                 "Send the item list, brand and quantities in the ticket notes.")
-        await itx.response.send_message(
-            embed=card(itx.guild, "🛍 Groceries", body, discord.Color.green(), "PICK A MODE"),
-            view=GroceryView(bot), ephemeral=True)
+        await itx.response.send_message(embed=grocery_embed(itx.guild),
+                                        view=grocery_view(itx.guild), ephemeral=True)
 
     @discord.ui.button(label="Check Price", emoji="🧮", style=discord.ButtonStyle.primary,
                        custom_id="grub:price", row=1)
@@ -793,6 +819,20 @@ def order_embed(guild):
     return card(guild, "🍔 ORDER HERE", body, colour, "ORDER HERE · PICK A METHOD")
 
 
+def grocery_embed(guild):
+    state = bot.db["status"]
+    dot, label, _, _ = STATUS[state]
+    body = (
+        f"{dot} **{label}**\n"
+        "Pick **Delivery** or **Pickup**, then name the store and list every item.\n\n"
+        "**Eligible stores**\n" + "\n".join(f"• {s}" for s in GROCERY_STORES) + "\n\n"
+        f"💲 **{GROCERY_PCT}% off · ${GROCERY_MIN:.0f}.00 minimum**\n"
+        "Send the item list, brand and quantities in the ticket notes.\n"
+        "Pay after the bill. Payment note: **DONATION**."
+    )
+    return card(guild, "🛍 GROCERIES", body, discord.Color.green(), "DELIVERY OR PICKUP")
+
+
 def status_embed(guild):
     state = bot.db["status"]
     dot, label, colour, blurb = STATUS[state]
@@ -973,6 +1013,7 @@ async def on_presence_update(before, after):
     if before.status != after.status:
         await refresh_duty(after.guild)
         await refresh_order_panel(after.guild)
+        await refresh_grocery_panel(after.guild)
 
 @bot.event
 async def on_member_remove(member):
@@ -1125,6 +1166,13 @@ async def setup(ctx):
     with contextlib.suppress(discord.HTTPException):
         await vouches.send(view=VouchView(bot))
 
+    # groceries block lives in the order channel by default
+    with contextlib.suppress(discord.HTTPException):
+        gm = await order.send(embed=grocery_embed(guild), view=grocery_view(guild))
+        bot.db["grocery_chan"] = order.id
+        bot.db["grocery_msg"] = gm.id
+        save_db()
+
     await refresh_all(guild)
 
     # pin the order panel so it stays on top
@@ -1174,6 +1222,26 @@ async def duty_cmd(ctx):
     await refresh_duty(ctx.guild)
     with contextlib.suppress(discord.HTTPException):
         await ctx.message.add_reaction("👨‍🍳")
+
+@bot.command(name="groceries", aliases=["grocery", "groc"])
+@commands.guild_only()
+@staff_only()
+async def groceries_cmd(ctx, channel: discord.TextChannel = None):
+    """Post the groceries ordering block into a channel."""
+    target = channel or ctx.channel
+    try:
+        msg = await target.send(embed=grocery_embed(ctx.guild), view=grocery_view(ctx.guild))
+    except discord.HTTPException as exc:
+        return await ctx.reply(f"Couldn't post there: `{exc}`", mention_author=False)
+
+    bot.db["grocery_chan"] = target.id
+    bot.db["grocery_msg"] = msg.id
+    save_db()
+
+    if target != ctx.channel:
+        await ctx.reply(f"Groceries panel posted in {target.mention}.", mention_author=False)
+    with contextlib.suppress(discord.HTTPException):
+        await ctx.message.add_reaction("🛍")
 
 @bot.command(name="done")
 @commands.guild_only()
