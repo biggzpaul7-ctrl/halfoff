@@ -31,6 +31,7 @@ WHITELIST = {int(x) for x in os.getenv("ANTINUKE_WHITELIST", "").split(",") if x
 
 DIRECT_MIN, DIRECT_MAX = 10.0, 35.0
 DIRECT_PCT, UBER_PCT, UBER_MIN = 63, 55, 14.0
+GROCERY_PCT, GROCERY_MIN = 55, 20.0
 
 NUKER_WINDOW = 20          # seconds
 NUKER_THRESHOLD = 3        # actions in that window
@@ -46,6 +47,11 @@ UBER_ONLY = [
     "Applebee's", "Panda Express", "Church's Chicken", "Wingstop",
 ]
 MAYBE = ["IHOP", "Tropical Smoothie Cafe"]
+GROCERY_STORES = [
+    "ALDI", "Sprouts Farmers Market", "Kroger", "Publix", "The Fresh Market",
+    "Wegmans", "Stop & Shop", "Fresh Thyme Market", "Natural Grocers",
+    "Fred Meyer", "Superior Grocers",
+]
 
 CH = {
     "cat_start": "🚩・ENTER",
@@ -215,6 +221,78 @@ def overwrites(guild, kind):
     return {}
 
 # ----------------------------------------------------------------------------
+# panel plumbing (edit-or-recreate, never raises)
+# ----------------------------------------------------------------------------
+
+async def edit_or_send(channel, key, **kwargs):
+    """Edit the stored panel message, or post a fresh one. Returns message or None."""
+    if channel is None:
+        return None
+    mid = bot.db.get(key)
+    if mid:
+        msg = None
+        try:
+            msg = await channel.fetch_message(mid)
+        except discord.HTTPException:
+            msg = None
+        if msg is not None:
+            try:
+                return await msg.edit(**kwargs)
+            except discord.HTTPException:
+                pass
+    try:
+        msg = await channel.send(**kwargs)
+    except discord.HTTPException:
+        return None
+    bot.db[key] = msg.id
+    save_db()
+    return msg
+
+async def refresh_order_panel(guild):
+    try:
+        ch = guild.get_channel(bot.db["channels"].get("order", 0))
+        if ch is None:
+            return
+        allowed = order_open(guild)
+        view = OrderView(bot)
+        for item in view.children:
+            if getattr(item, "custom_id", "") in ("grub:direct", "grub:uber", "grub:grocery"):
+                item.disabled = not allowed
+        await edit_or_send(ch, "order_msg", embed=order_embed(guild), view=view)
+    except Exception as exc:
+        print(f"[order panel] {exc!r}")
+
+async def refresh_status_panel(guild):
+    try:
+        ch = guild.get_channel(bot.db["channels"].get("status", 0))
+        if ch is None:
+            return
+        await edit_or_send(ch, "status_msg", embed=status_embed(guild))
+    except Exception as exc:
+        print(f"[status panel] {exc!r}")
+
+async def refresh_duty(guild):
+    try:
+        ch = guild.get_channel(bot.db["channels"].get("duty", 0))
+        if ch is None:
+            return
+        await edit_or_send(ch, "duty_msg", embed=duty_embed(guild))
+    except Exception as exc:
+        print(f"[duty panel] {exc!r}")
+
+async def refresh_all(guild):
+    await refresh_order_panel(guild)
+    await refresh_status_panel(guild)
+    await refresh_duty(guild)
+
+async def set_status(guild, state):
+    if state not in STATUS:
+        return
+    bot.db["status"] = state
+    save_db()
+    await refresh_all(guild)
+
+# ----------------------------------------------------------------------------
 # anti-nuke
 # ----------------------------------------------------------------------------
 
@@ -318,6 +396,51 @@ class UberModal(discord.ui.Modal, title="Uber Eats Order"):
         await itx.followup.send(f"Ticket opened: {ch.mention}", ephemeral=True)
 
 
+class GroceryModal(discord.ui.Modal):
+    def __init__(self, mode: str):
+        super().__init__(title=f"Groceries · {mode.title()}")
+        self.mode = mode
+
+        self.store = discord.ui.TextInput(label="Store", placeholder="Kroger / ALDI / Publix…", max_length=80)
+        self.total = discord.ui.TextInput(label="Estimated cart total",
+                                          placeholder="Example: 84.30 after tax", max_length=20)
+        self.notes = discord.ui.TextInput(label="Items / notes", style=discord.TextStyle.paragraph,
+                                          placeholder="List the items, brands, quantities", required=False,
+                                          max_length=400)
+
+        self.add_item(self.store)
+        if mode == "delivery":
+            self.address = discord.ui.TextInput(label="Delivery address", style=discord.TextStyle.paragraph,
+                                                placeholder="Street, city, state, ZIP", max_length=300)
+            self.add_item(self.address)
+        self.add_item(self.total)
+        self.add_item(self.notes)
+
+    async def on_submit(self, itx: discord.Interaction):
+        await itx.response.defer(ephemeral=True, thinking=True)
+        data = {
+            "store": self.store.value, "mode": self.mode,
+            "notes": self.notes.value or "—", "price": self.total.value,
+            "address": getattr(self, "address", None).value if getattr(self, "address", None) else None,
+        }
+        ch = await create_ticket(itx.guild, itx.user, "groceries", data)
+        await itx.followup.send(f"Ticket opened: {ch.mention}", ephemeral=True)
+
+
+class GroceryView(discord.ui.View):
+    def __init__(self, botref):
+        super().__init__(timeout=180)
+        self.bot = botref
+
+    @discord.ui.button(label="Delivery", emoji="🚚", style=discord.ButtonStyle.success)
+    async def delivery(self, itx: discord.Interaction, _):
+        await itx.response.send_modal(GroceryModal("delivery"))
+
+    @discord.ui.button(label="Pickup", emoji="🛍", style=discord.ButtonStyle.primary)
+    async def pickup(self, itx: discord.Interaction, _):
+        await itx.response.send_modal(GroceryModal("pickup"))
+
+
 class PriceModal(discord.ui.Modal, title="Check Price"):
     total = discord.ui.TextInput(label="Final checkout total",
                                  placeholder="Example: 38.50 after tax and fees", max_length=30)
@@ -329,12 +452,14 @@ class PriceModal(discord.ui.Modal, title="Check Price"):
         except ValueError:
             return await itx.response.send_message("Couldn't read that total — try `38.50`.", ephemeral=True)
         d, u = quote_direct(total), quote_uber(total)
+        g = max(GROCERY_MIN, total * (1 - GROCERY_PCT / 100))
         order_ch = itx.guild.get_channel(bot.db["channels"].get("order", 0))
         where = order_ch.mention if order_ch else "the order channel"
         e = card(itx.guild, "🧮 Your quote",
                  f"**Checkout:** {money(total)}\n"
                  f"**Direct:** {money(d)}  `{DIRECT_PCT}% off, ${DIRECT_MIN:.0f}–${DIRECT_MAX:.0f} band`\n"
-                 f"**Uber Eats:** {money(u)}  `{UBER_PCT}% off, ${UBER_MIN:.0f} minimum`\n\n"
+                 f"**Uber Eats:** {money(u)}  `{UBER_PCT}% off, ${UBER_MIN:.0f} minimum`\n"
+                 f"**Groceries:** {money(g)}  `{GROCERY_PCT}% off, ${GROCERY_MIN:.0f} minimum`\n\n"
                  f"Rounding lands on the nearest $1 / 50¢. Tap a button in {where} to lock it in.",
                  discord.Color.blurple(), "QUOTE ONLY · FINAL BILL COMES FROM YOUR CHEF")
         await itx.response.send_message(embed=e, ephemeral=True)
@@ -361,6 +486,20 @@ class OrderView(discord.ui.View):
                 "Orders are closed right now — wait for 🟢 and a chef on the board.", ephemeral=True)
         await itx.response.send_modal(UberModal())
 
+    @discord.ui.button(label="Groceries", emoji="🛍", style=discord.ButtonStyle.success,
+                       custom_id="grub:grocery", row=0)
+    async def grocery(self, itx: discord.Interaction, _):
+        if not order_open(itx.guild):
+            return await itx.response.send_message(
+                "Orders are closed right now — wait for 🟢 and a chef on the board.", ephemeral=True)
+        body = "**Eligible stores**\nPickup or delivery at any of these:\n\n" + \
+               "\n".join(f"• {s}" for s in GROCERY_STORES)
+        body += (f"\n\n💲 {GROCERY_PCT}% off · ${GROCERY_MIN:.0f}.00 minimum\n"
+                 "Send the item list, brand and quantities in the ticket notes.")
+        await itx.response.send_message(
+            embed=card(itx.guild, "🛍 Groceries", body, discord.Color.green(), "PICK A MODE"),
+            view=GroceryView(bot), ephemeral=True)
+
     @discord.ui.button(label="Check Price", emoji="🧮", style=discord.ButtonStyle.primary,
                        custom_id="grub:price", row=1)
     async def price(self, itx: discord.Interaction, _):
@@ -372,6 +511,7 @@ class OrderView(discord.ui.View):
         body = "**Direct**\n" + "\n".join(f"• {r}" for r in RESTAURANTS)
         body += "\n\n**Uber Eats (group link required)**\n" + "\n".join(f"• {r}" for r in UBER_ONLY)
         body += "\n\n**~50% chance of working**\n" + "\n".join(f"• {r}" for r in MAYBE)
+        body += "\n\n**Groceries (delivery or pickup)**\n" + "\n".join(f"• {s}" for s in GROCERY_STORES)
         await itx.response.send_message(embed=card(itx.guild, "📋 Available restaurants", body,
                                                    footer="MENU · SUBJECT TO STOCK"), ephemeral=True)
 
@@ -380,6 +520,7 @@ class OrderView(discord.ui.View):
     async def pricing(self, itx: discord.Interaction, _):
         body = (f"**Direct:** ${DIRECT_MIN:.0f}.00 up to ${DIRECT_MAX:.0f}.00 — {DIRECT_PCT}% off above\n"
                 f"**Uber Eats:** {UBER_PCT}% off · ${UBER_MIN:.0f}.00 minimum\n"
+                f"**Groceries:** {GROCERY_PCT}% off · ${GROCERY_MIN:.0f}.00 minimum\n"
                 "**Full checkout · nearest $1 / 50¢ rounds up**\n\n"
                 "**Payment**\nPayPal · Zelle · Apple Pay · Venmo · Cash App · Crypto\n\n"
                 "**⚠ Pay after bill**\nWait for your chef's bill in your private ticket.\n"
@@ -472,7 +613,7 @@ class VouchModal(discord.ui.Modal, title="Leave a vouch"):
         e = discord.Embed(title=f"VOUCH #{bot.db['vouch_seq']} · {itx.user.display_name}",
                           description=f"⭐ **{self.rating.value}/5**\n> {self.note.value}",
                           colour=discord.Color.gold())
-        e.add_field(name="VOUCHES", value=f"✅ {min(count, 10)}/10 · /account")
+        e.add_field(name="VOUCHES", value=f"✅ {min(count, 10)}/10 · !account")
         if image:
             e.set_image(url=image.url)
         e.set_thumbnail(url=emblem(itx.guild))
@@ -531,7 +672,8 @@ async def create_ticket(guild, user, kind, data):
             ow[r] = ro(view_channel=True, send_messages=True, read_message_history=True,
                        attach_files=True, embed_links=True, add_reactions=True)
 
-    name = f"🧾・{user.name}-{kind}"[:95]
+    slug = {"direct": "direct", "uber": "uber", "groceries": "groc"}.get(kind, kind)
+    name = f"🧾・{user.name}-{slug}"[:95]
     ch = await guild.create_text_channel(name, category=cat, overwrites=ow,
                                          topic=f"ticket|{user.id}|{kind}|open",
                                          reason=f"{kind} ticket for {user}")
@@ -540,9 +682,14 @@ async def create_ticket(guild, user, kind, data):
     if kind == "direct":
         lines += [f"**Restaurant:** {data['restaurant']}", f"**Address:** {data['address']}",
                   f"**Notes:** {data['notes']}", f"**Checkout:** {data['price']}"]
-    else:
+    elif kind == "uber":
         lines += [f"**Group link:** {data['link']}", f"**Checkout:** {data['price']}",
                   f"**Payment:** {data['method']}"]
+    else:
+        lines += [f"**Store:** {data['store']}", f"**Mode:** {data['mode'].upper()}"]
+        if data.get("address"):
+            lines.append(f"**Address:** {data['address']}")
+        lines += [f"**Items / notes:** {data['notes']}", f"**Est. cart:** {data['price']}"]
 
     e = card(guild, f"🧾 {kind.upper()} TICKET", "\n".join(lines), discord.Color.gold(),
              "WAIT FOR A CLAIM · PAY AFTER BILL · NOTE: DONATION")
@@ -615,13 +762,16 @@ def rules_embed(guild):
 
 def howto_embed(guild):
     body = (
-        "**Direct or Uber Eats. One private ticket.**\n\n"
+        "**Direct, Uber Eats or Groceries. One private ticket.**\n\n"
         f"🛒 **DIRECT ORDER**\n${DIRECT_MIN:.0f}.00 up to ${DIRECT_MAX:.0f}.00 · {DIRECT_PCT}% off above\n"
         "1. Tap **Direct Order**\n2. Fill the form\n3. Send your cart screenshot\n4. Chef claims, bills, serves\n\n"
         f"🛵 **UBER EATS**\n{UBER_PCT}% off · ${UBER_MIN:.0f}.00 minimum\n"
         "1. Start an unlocked group order\n2. Check the delivery address\n"
         "3. Tap **Uber Eats** and send the link + total\n4. Chef claims, bills, serves\n\n"
-        "⚠ Both buttons are grey while the shop is 🔴 closed or no chef is on duty."
+        f"🛍 **GROCERIES**\n{GROCERY_PCT}% off · ${GROCERY_MIN:.0f}.00 minimum\n"
+        "1. Tap **Groceries**\n2. Pick **Delivery** or **Pickup**\n"
+        "3. Name the store and list every item\n4. Chef claims, bills, shops\n\n"
+        "⚠ All order buttons are grey while the shop is 🔴 closed or no chef is on duty."
     )
     return card(guild, "📖 HOW TO ORDER", body, discord.Color.gold(), "ORDER · CLAIM · PAY · SERVE")
 
@@ -633,9 +783,11 @@ def order_embed(guild):
     body = (
         f"{dot} **{label}**\n{blurb}\n\n"
         f"💲 **PRICING**\nDirect ${DIRECT_MIN:.0f}.00 up to ${DIRECT_MAX:.0f}.00 · {DIRECT_PCT}% off above\n"
-        f"Uber Eats {UBER_PCT}% off · ${UBER_MIN:.0f}.00 minimum\n\n"
-        "📖 **HOW IT WORKS**\n1. Tap **Direct Order** or **Uber Eats**\n"
-        "2. Send your cart / group link + total\n3. Chef claims → bill → pay with note **DONATION** → served\n\n"
+        f"Uber Eats {UBER_PCT}% off · ${UBER_MIN:.0f}.00 minimum\n"
+        f"Groceries {GROCERY_PCT}% off · ${GROCERY_MIN:.0f}.00 minimum\n\n"
+        "📖 **HOW IT WORKS**\n1. Tap **Direct Order**, **Uber Eats** or **Groceries**\n"
+        "2. Fill the form and send your cart / link / item list\n"
+        "3. Chef claims → bill → pay with note **DONATION** → served\n\n"
         f"👨‍🍳 **CHEFS ON DUTY**\n{', '.join(m.mention for m in chefs) if chefs else 'Nobody clocked in.'}"
     )
     return card(guild, "🍔 ORDER HERE", body, colour, "ORDER HERE · PICK A METHOD")
@@ -706,10 +858,12 @@ def faq_embed(guild):
     body = (
         "Need help? Open 🎫・support.\n\n"
         "🛒 **ORDERING**\n• Order in 🍔・place-order\n• Direct: send your cart screenshot\n"
-        "• Uber Eats: send your group link and checkout total\n• Choose delivery or pickup in the form\n\n"
+        "• Uber Eats: send your group link and checkout total\n"
+        "• Groceries: pick delivery or pickup, name the store, list the items\n\n"
         "💲 **PRICING**\n"
         f"• Direct: ${DIRECT_MIN:.0f}.00 up to ${DIRECT_MAX:.0f}.00\n• Above ${DIRECT_MAX:.0f}.00: {DIRECT_PCT}% off\n"
-        f"• Uber Eats: {UBER_PCT}% off · ${UBER_MIN:.0f}.00 minimum\n\n"
+        f"• Uber Eats: {UBER_PCT}% off · ${UBER_MIN:.0f}.00 minimum\n"
+        f"• Groceries: {GROCERY_PCT}% off · ${GROCERY_MIN:.0f}.00 minimum\n\n"
         "💳 **PAYMENT**\nPayPal · Zelle · Apple Pay · Venmo · Cash App · Crypto\n"
         "• Pay only after the chef sends your bill\n• Payment stays in your private ticket\n"
         "• Payment note: **DONATION**\n\n"
@@ -744,74 +898,6 @@ def support_embed(guild):
     return card(guild, "🎫 SUPPORT", body, discord.Color.blurple(), "REAL PROBLEM · REAL HELP")
 
 # ----------------------------------------------------------------------------
-# panel refresh
-# ----------------------------------------------------------------------------
-
-async def refresh_order_panel(guild):
-    ch = guild.get_channel(bot.db["channels"].get("order", 0))
-    if not ch:
-        return
-    state = bot.db["status"]
-    chefs = online_chefs(guild)
-    allowed = state == "open" and bool(chefs)
-    view = OrderView(bot)
-    for item in view.children:
-        if getattr(item, "custom_id", "") in ("grub:direct", "grub:uber"):
-            item.disabled = not allowed
-
-    mid = bot.db.get("order_msg")
-    msg = None
-    if mid:
-        with contextlib.suppress(discord.NotFound, discord.Forbidden):
-            msg = await ch.fetch_message(mid)
-    if msg:
-        with contextlib.suppress(discord.HTTPException):
-            await msg.edit(embed=order_embed(guild), view=view)
-    else:
-        m = await ch.send(embed=order_embed(guild), view=view)
-        bot.db["order_msg"] = m.id
-        save_db()
-
-async def refresh_status_panel(guild):
-    ch = guild.get_channel(bot.db["channels"].get("status", 0))
-    if not ch:
-        return
-    mid = bot.db.get("status_msg")
-    msg = None
-    if mid:
-        with contextlib.suppress(discord.NotFound, discord.Forbidden):
-            msg = await ch.fetch_message(mid)
-    if msg:
-        with contextlib.suppress(discord.HTTPException):
-            await msg.edit(embed=status_embed(guild))
-    else:
-        m = await ch.send(embed=status_embed(guild))
-        bot.db["status_msg"] = m.id
-        save_db()
-
-async def refresh_duty(guild):
-    ch = guild.get_channel(bot.db["channels"].get("duty", 0))
-    if not ch:
-        return
-    mid = bot.db.get("duty_msg")
-    msg = None
-    if mid:
-        with contextlib.suppress(discord.NotFound, discord.Forbidden):
-            msg = await ch.fetch_message(mid)
-    if msg:
-        with contextlib.suppress(discord.HTTPException):
-            await msg.edit(embed=duty_embed(guild))
-    else:
-        m = await ch.send(embed=duty_embed(guild))
-        bot.db["duty_msg"] = m.id
-        save_db()
-
-async def refresh_all(guild):
-    await refresh_order_panel(guild)
-    await refresh_status_panel(guild)
-    await refresh_duty(guild)
-
-# ----------------------------------------------------------------------------
 # events
 # ----------------------------------------------------------------------------
 
@@ -820,6 +906,25 @@ async def on_ready():
     print(f"logged in as {bot.user} ({bot.user.id})")
     if not duty_loop.is_running():
         duty_loop.start()
+    # re-render every panel so a deleted or stale message heals on boot
+    for guild in bot.guilds:
+        await refresh_all(guild)
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.CheckFailure):
+        with contextlib.suppress(discord.HTTPException):
+            await ctx.reply("Chef or staff only.", mention_author=False)
+        return
+    if isinstance(error, commands.MissingPermissions):
+        with contextlib.suppress(discord.HTTPException):
+            await ctx.reply("You need Administrator for that.", mention_author=False)
+        return
+    print(f"[command error] {ctx.command}: {error!r}")
+    with contextlib.suppress(discord.HTTPException):
+        await ctx.reply(f"`{ctx.command}` failed: `{type(error).__name__}: {error}`", mention_author=False)
 
 @bot.event
 async def on_member_join(member):
@@ -906,7 +1011,7 @@ async def on_message(message):
             save_db()
             e = discord.Embed(title=f"VOUCH #{bot.db['vouch_seq']} · {message.author.display_name}",
                               description="✅ proof attached", colour=discord.Color.gold())
-            e.add_field(name="VOUCHES", value=f"✅ {min(count, 10)}/10 · /account")
+            e.add_field(name="VOUCHES", value=f"✅ {min(count, 10)}/10 · !account")
             e.set_image(url=att.url)
             e.set_thumbnail(url=emblem(message.guild))
             e.set_footer(text="VOUCHED · REAL PROOF")
@@ -1038,37 +1143,40 @@ async def setup(ctx):
         "Give staff the `Staff` role, chefs the `Chefs` role, then run `!openshop`."
     ))
 
-@bot.command(name="openshop")
+@bot.command(name="openshop", aliases=["open", "shopopen"])
+@commands.guild_only()
 @staff_only()
 async def openshop(ctx):
-    bot.db["status"] = "open"
-    save_db()
-    await refresh_all(ctx.guild)
-    await ctx.message.add_reaction("🟢")
+    await set_status(ctx.guild, "open")
+    with contextlib.suppress(discord.HTTPException):
+        await ctx.message.add_reaction("🟢")
 
-@bot.command(name="closeshop")
+@bot.command(name="closeshop", aliases=["close_shop", "shopclose"])
+@commands.guild_only()
 @staff_only()
 async def closeshop(ctx):
-    bot.db["status"] = "closed"
-    save_db()
-    await refresh_all(ctx.guild)
-    await ctx.message.add_reaction("🔴")
+    await set_status(ctx.guild, "closed")
+    with contextlib.suppress(discord.HTTPException):
+        await ctx.message.add_reaction("🔴")
 
-@bot.command(name="shopdown")
+@bot.command(name="shopdown", aliases=["down", "shop_down"])
+@commands.guild_only()
 @staff_only()
 async def shopdown(ctx):
-    bot.db["status"] = "down"
-    save_db()
-    await refresh_all(ctx.guild)
-    await ctx.message.add_reaction("🟠")
+    await set_status(ctx.guild, "down")
+    with contextlib.suppress(discord.HTTPException):
+        await ctx.message.add_reaction("🟠")
 
 @bot.command(name="duty")
+@commands.guild_only()
 @staff_only()
 async def duty_cmd(ctx):
     await refresh_duty(ctx.guild)
-    await ctx.message.add_reaction("👨‍🍳")
+    with contextlib.suppress(discord.HTTPException):
+        await ctx.message.add_reaction("👨‍🍳")
 
 @bot.command(name="done")
+@commands.guild_only()
 @staff_only()
 async def done(ctx):
     topic = ctx.channel.topic or ""
@@ -1085,6 +1193,7 @@ async def done(ctx):
                     view=StoreView(customer), mention_author=False)
 
 @bot.command(name="close")
+@commands.guild_only()
 @staff_only()
 async def close_cmd(ctx):
     if not (ctx.channel.topic or "").startswith("ticket|"):
@@ -1095,11 +1204,13 @@ async def close_cmd(ctx):
         await ctx.channel.delete(reason=f"closed by {ctx.author}")
 
 @bot.command(name="vouch")
+@commands.guild_only()
 async def vouch_cmd(ctx):
     await ctx.reply("Use the ⭐ **Vouch** button in the vouches channel — attach your photo there first.",
                     mention_author=False)
 
 @bot.command(name="invite")
+@commands.guild_only()
 async def invite_cmd(ctx):
     with contextlib.suppress(discord.HTTPException, discord.Forbidden):
         invites = await ctx.guild.invites()
@@ -1112,6 +1223,7 @@ async def invite_cmd(ctx):
         await ctx.reply(f"Your link: https://discord.gg/{inv.code}", mention_author=False)
 
 @bot.command(name="invites")
+@commands.guild_only()
 async def invites_cmd(ctx, member: discord.Member = None):
     target = member or ctx.author
     rec = bot.db["invites"].get(str(target.id), {"count": 0, "joined": []})
@@ -1128,6 +1240,7 @@ async def invites_cmd(ctx, member: discord.Member = None):
                     mention_author=False)
 
 @bot.command(name="account")
+@commands.guild_only()
 async def account_cmd(ctx, member: discord.Member = None):
     target = member or ctx.author
     v = bot.db["vouches"].get(str(target.id), 0)
