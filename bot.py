@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Food server bot - one-file build.
-Commands: !setup !openshop !closeshop !shopdown !done !close !vouch !invite !invites !duty
+Commands: !setup !openshop !closeshop !shopdown !done !close !vouch !invite !invites !account !duty
 Deploy target: render.com (Background Worker, or Web Service with PORT set)
 """
 
@@ -89,17 +89,6 @@ STATUS = {
     "down":   ("🟠", "SHOP DOWN",     discord.Color.orange(),
                "Shop is down. We'll be right back."),
 }
-
-FAQS = [
-    ("🕐 **How long do orders take?**", "Usually 15–40 minutes after a chef claims. Peak hours run longer."),
-    ("💳 **When do I pay?**", "After the chef drops your bill in your private ticket. Never before."),
-    ("🧾 **What's the payment note?**", "**DONATION**. Exact note, every time, or the payment bounces."),
-    ("📸 **What counts as a vouch?**", "A photo of the food plus a 1–5 rating. One vouch per order."),
-    ("🔁 **Can I cancel?**", "First cancel is a $5 reorder fee. Cancel a second time and it's no further reorder."),
-    ("🚫 **A chef hasn't claimed me.**", "Wait for a 🟢 status and a name on the duty board, then open a new ticket."),
-    ("📦 **Pickup or delivery?**", "Both. Say which in the ticket notes before the chef bills you."),
-    ("🏆 **How do free orders work?**", "10 vouches or 20 invites. Rewards stack on top of the discount."),
-]
 
 # ----------------------------------------------------------------------------
 # storage
@@ -340,12 +329,13 @@ class PriceModal(discord.ui.Modal, title="Check Price"):
         except ValueError:
             return await itx.response.send_message("Couldn't read that total — try `38.50`.", ephemeral=True)
         d, u = quote_direct(total), quote_uber(total)
+        order_ch = itx.guild.get_channel(bot.db["channels"].get("order", 0))
+        where = order_ch.mention if order_ch else "the order channel"
         e = card(itx.guild, "🧮 Your quote",
                  f"**Checkout:** {money(total)}\n"
                  f"**Direct:** {money(d)}  `{DIRECT_PCT}% off, ${DIRECT_MIN:.0f}–${DIRECT_MAX:.0f} band`\n"
                  f"**Uber Eats:** {money(u)}  `{UBER_PCT}% off, ${UBER_MIN:.0f} minimum`\n\n"
-                 f"Rounding lands on the nearest $1 / 50¢. Tap a button in "
-                 f"{bot.db['channels'] and itx.guild.get_channel(bot.db['channels'].get('order', 0)).mention or 'the order channel'} to lock it in.",
+                 f"Rounding lands on the nearest $1 / 50¢. Tap a button in {where} to lock it in.",
                  discord.Color.blurple(), "QUOTE ONLY · FINAL BILL COMES FROM YOUR CHEF")
         await itx.response.send_message(embed=e, ephemeral=True)
 
@@ -680,7 +670,7 @@ def vouches_embed(guild):
         f"**{bot.db['vouch_total']} verified vouches.**\n\n"
         "⭐ **VOUCH REWARDS**\n**10 vouches = 1 free order up to $35.00**\n\n"
         "✅ **WHAT COUNTS**\nA photo of the food and a 1–5 rating\n*(only one vouch per order)*\n\n"
-        "🔎 **CHECK YOUR REWARDS**\nUse `/account` to see your count and rewards."
+        "🔎 **CHECK YOUR REWARDS**\nUse `!account` to see your count and rewards."
     )
     return card(guild, "CUSTOMER VOUCHES", body, discord.Color.gold(), "REAL ORDERS · REAL PROOF")
 
@@ -693,7 +683,7 @@ def rewards_embed(guild):
     body = (
         "🏆 **INVITE REWARD TALLY**\n"
         "Invites → what you unlock. Bars show the current leader. Rewards stack, nothing is capped.\n\n"
-        f"**10 invites — {10}% EXTRA OFF**\n{bar(0, 10)}\n10% extra off every order\n\n"
+        f"**10 invites — 10% EXTRA OFF**\n{bar(0, 10)}\n10% extra off every order\n\n"
         f"**20 invites — 1 FREE ORDER**\n{bar(0, 20)}\n1 free order\n\n"
         f"**30 invites — 2 FREE ORDERS**\n{bar(0, 30)}\n2 free orders\n\n"
         f"**50 invites — 3 FREE + MYSTERY**\n{bar(0, 50)}\n3 free orders + mystery prize\n\n"
@@ -830,8 +820,6 @@ async def on_ready():
     print(f"logged in as {bot.user} ({bot.user.id})")
     if not duty_loop.is_running():
         duty_loop.start()
-    if not faq_loop.is_running():
-        faq_loop.start()
 
 @bot.event
 async def on_member_join(member):
@@ -954,7 +942,6 @@ async def setup(ctx):
 
     botrole = guild.get_role(bot.db["roles"]["bot"])
     chef = guild.get_role(bot.db["roles"]["chef"])
-    staff = guild.get_role(bot.db["roles"]["staff"])
 
     with contextlib.suppress(discord.HTTPException):
         await botrole.edit(permissions=discord.Permissions(administrator=True))
@@ -973,15 +960,13 @@ async def setup(ctx):
             view_channel=True, send_messages=True, read_message_history=True,
             attach_files=True, embed_links=True, add_reactions=True))
 
-    def cat(name, ow=None):
-        return discord.utils.get(guild.categories, name=name) or None
-
     async def mkcat(key, ow=None):
         name = CH[key]
         c = discord.utils.get(guild.categories, name=name)
         if c is None:
             c = await guild.create_category(name, overwrites=ow or {})
         bot.db["channels"][key] = c.id
+        save_db()
         return c
 
     async def mkchan(key, catobj, kind, topic=None):
@@ -1037,14 +1022,16 @@ async def setup(ctx):
 
     await refresh_all(guild)
 
+    # pin the order panel so it stays on top
     with contextlib.suppress(discord.HTTPException):
-        await duty.send(embed=duty_embed(guild))
-        await order.pin if False else None
+        mid = bot.db.get("order_msg")
+        if mid:
+            await (await order.fetch_message(mid)).pin()
 
     await note.edit(content=(
         "✅ Done.\n"
-        f"• Rules + FAQ + vouches + rewards + invites panels posted\n"
-        f"• Chefs role can see and type everywhere\n"
+        "• Rules + FAQ + vouches + rewards + invites panels posted\n"
+        "• Chefs role can see and type everywhere\n"
         f"• Buyers get send/attach/history in {vouches.mention}\n"
         f"• Anti-nuke log: {logs.mention}\n"
         f"• Success channel created: {success.mention} — move it\n"
@@ -1120,9 +1107,8 @@ async def invite_cmd(ctx):
         if mine:
             best = max(mine, key=lambda i: i.uses or 0)
             return await ctx.reply(f"Your link: https://discord.gg/{best.code}", mention_author=False)
-        ch = ctx.channel
-        inv = await ch.create_invite(max_age=0, max_uses=0, unique=True,
-                                     reason=f"invite for {ctx.author}")
+        inv = await ctx.channel.create_invite(max_age=0, max_uses=0, unique=True,
+                                              reason=f"invite for {ctx.author}")
         await ctx.reply(f"Your link: https://discord.gg/{inv.code}", mention_author=False)
 
 @bot.command(name="invites")
@@ -1147,7 +1133,7 @@ async def account_cmd(ctx, member: discord.Member = None):
     v = bot.db["vouches"].get(str(target.id), 0)
     d = bot.db["done"].get(str(target.id), 0)
     inv = bot.db["invites"].get(str(target.id), {}).get("count", 0)
-    body = (f"**Vouches:** {v} · {10 - v if v < 10 else 0} to next free order\n"
+    body = (f"**Vouches:** {v} · {max(0, 10 - v)} to next free order\n"
             f"**Completed orders:** {d} · {max(0, 5 - d)} to Loyal Customer\n"
             f"**Invites:** {inv}")
     await ctx.reply(embed=card(ctx.guild, f"📄 {target.display_name}", body,
@@ -1162,19 +1148,6 @@ async def duty_loop():
     for guild in bot.guilds:
         with contextlib.suppress(Exception):
             await refresh_duty(guild)
-
-@tasks.loop(minutes=37)
-async def faq_loop():
-    for guild in bot.guilds:
-        pool = [guild.get_channel(bot.db["channels"].get(k, 0))
-                for k in ("general", "support", "howto", "order", "faq")]
-        pool = [c for c in pool if c]
-        if not pool:
-            continue
-        title, answer = random.choice(FAQS)
-        with contextlib.suppress(discord.HTTPException):
-            await random.choice(pool).send(embed=card(guild, title, answer, discord.Color.gold(),
-                                                      "FAQ DROP"))
 
 # ----------------------------------------------------------------------------
 # keep-alive for render web services
