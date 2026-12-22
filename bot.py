@@ -2,20 +2,18 @@
 # -*- coding: utf-8 -*-
 """
 Food server bot - one-file build.
-Commands: !setup !updateserver !openshop !closeshop !shopdown !done !close !vouch !invite !invites !account !duty !groceries
+Commands: !setup !updateserver !openshop !closeshop !shopdown !done !close !vouch !invite !invites !account !duty !groceries !debug
 Deploy target: render.com (Background Worker, or Web Service with PORT set)
 """
 
 import os
 import json
 import time
-import random
 import asyncio
 import datetime
 import contextlib
 
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 from aiohttp import web
 
@@ -33,8 +31,8 @@ DIRECT_MIN, DIRECT_MAX = 10.0, 35.0
 DIRECT_PCT, UBER_PCT, UBER_MIN = 63, 55, 14.0
 GROCERY_PCT, GROCERY_MIN = 55, 20.0
 
-NUKER_WINDOW = 20          # seconds
-NUKER_THRESHOLD = 3        # actions in that window
+NUKER_WINDOW = 20
+NUKER_THRESHOLD = 3
 
 RESTAURANTS = [
     "Domino's", "Jersey Mike's", "Papa John's", "Round Table Pizza", "Auntie Anne's",
@@ -78,7 +76,6 @@ CH = {
     "logs": "🛡・anti-nuke-log",
 }
 
-# (channel key, category key, overwrite kind, topic)
 SPEC = [
     ("welcome", "cat_start", "readonly", "Say hi. Read the rules next."),
     ("announcements", "cat_start", "readonly", "Drops, hours, price changes."),
@@ -126,8 +123,7 @@ DEFAULT_DB = {
     "order_msg": None, "status_msg": None, "duty_msg": None,
     "grocery_msg": None, "grocery_chan": None,
     "tickets": {}, "vouches": {}, "vouch_total": 235, "vouch_seq": 235,
-    "receipt": 89940, "invites": {}, "invite_map": {},
-    "done": {},
+    "receipt": 89940, "invites": {}, "invite_map": {}, "done": {},
 }
 
 def load_db():
@@ -151,12 +147,16 @@ def bump(table, key, amount=1):
     save_db()
     return bot.db[table][str(key)]
 
-def role_id(key):
-    return bot.db["roles"].get(key)
-
 def get_role(guild, key):
-    rid = role_id(key)
-    return guild.get_role(rid) if rid else None
+    """Role by cached id, falling back to name so a wiped DB self-heals."""
+    rid = bot.db["roles"].get(key)
+    role = guild.get_role(rid) if rid else None
+    if role is None:
+        role = discord.utils.get(guild.roles, name=ROLES[key])
+        if role is not None:
+            bot.db["roles"][key] = role.id
+            save_db()
+    return role
 
 # ----------------------------------------------------------------------------
 # helpers
@@ -175,19 +175,28 @@ def quote_uber(total):
     return max(UBER_MIN, total * (1 - UBER_PCT / 100))
 
 def online_chefs(guild):
-    """Informational only - presence can be stale right after a restart."""
     role = get_role(guild, "chef")
     if not role:
         return []
     return [m for m in role.members if not m.bot and m.status != discord.Status.offline]
 
-def order_open(guild):
-    """Ordering is gated on status alone. Presence never blocks a button."""
+def order_open(guild=None):
     return bot.db.get("status") == "open"
+
+def has_role(member, key):
+    rid = bot.db["roles"].get(key)
+    return bool(rid) and any(r.id == rid for r in getattr(member, "roles", []))
 
 def is_staff(member):
     return (has_role(member, "chef") or has_role(member, "staff")
             or member.guild_permissions.administrator)
+
+def ticket_owner(channel):
+    topic = channel.topic or ""
+    if topic.startswith("ticket|"):
+        with contextlib.suppress(Exception):
+            return int(topic.split("|")[1])
+    return 0
 
 def card(guild, title, body, colour=discord.Color.gold(), footer="REAL ORDERS · REAL PROOF"):
     e = discord.Embed(title=title, description=body, colour=colour)
@@ -197,8 +206,6 @@ def card(guild, title, body, colour=discord.Color.gold(), footer="REAL ORDERS ·
 
 async def ensure_role(guild, key, colour=discord.Color.blurple(), hoist=True):
     role = get_role(guild, key)
-    if role is None:
-        role = discord.utils.get(guild.roles, name=ROLES[key])
     if role is None:
         role = await guild.create_role(name=ROLES[key], colour=colour, hoist=hoist,
                                        mentionable=True, reason="setup")
@@ -249,14 +256,44 @@ def overwrites(guild, kind):
     return {}
 
 # ----------------------------------------------------------------------------
-# panel plumbing (edit-or-rebuild, verifies, never leaves a stale message)
+# status (authoritative copy lives in the status channel topic)
+# ----------------------------------------------------------------------------
+
+def status_marker(state):
+    return f"shop:{state}"
+
+async def adopt_status(guild):
+    """Pull status out of Discord so restarts and multiple instances agree."""
+    ch = guild.get_channel(bot.db["channels"].get("status", 0))
+    if ch is None:
+        return bot.db.get("status", "closed")
+    topic = ch.topic or ""
+    for state in STATUS:
+        if status_marker(state) in topic:
+            bot.db["status"] = state
+            return state
+    return bot.db.get("status", "closed")
+
+async def write_status(guild, state):
+    if state not in STATUS:
+        return
+    bot.db["status"] = state
+    save_db()
+    ch = guild.get_channel(bot.db["channels"].get("status", 0))
+    if ch:
+        with contextlib.suppress(discord.HTTPException):
+            await ch.edit(topic=f"{status_marker(state)} · live service status")
+
+async def set_status(guild, state):
+    await write_status(guild, state)
+    bot._sig[guild.id] = panel_sig(guild)
+    await refresh_all(guild)
+
+# ----------------------------------------------------------------------------
+# panel plumbing
 # ----------------------------------------------------------------------------
 
 async def edit_or_send(channel, key, **kwargs):
-    """
-    Edit the stored panel message. If the edit fails OR the component count
-    doesn't stick, delete the stale message and post a fresh one.
-    """
     if channel is None:
         return None
     mid = bot.db.get(key)
@@ -268,13 +305,12 @@ async def edit_or_send(channel, key, **kwargs):
             msg = await channel.fetch_message(mid)
         except discord.HTTPException:
             msg = None
-
         if msg is not None:
+            edited = None
             try:
                 edited = await msg.edit(**kwargs)
             except discord.HTTPException:
                 edited = None
-
             if edited is not None:
                 if view is None:
                     return edited
@@ -299,7 +335,7 @@ async def refresh_order_panel(guild):
         if ch is None:
             return
         view = OrderView(bot)
-        allowed = order_open(guild)
+        allowed = order_open()
         for item in view.children:
             if getattr(item, "custom_id", "") in ("grub:direct", "grub:uber", "grub:grocery"):
                 item.disabled = not allowed
@@ -344,24 +380,14 @@ def panel_sig(guild):
     return (bot.db.get("status"), tuple(sorted(m.id for m in online_chefs(guild))))
 
 async def refresh_buttons(guild):
-    """Re-render only when status or the chef list actually changed."""
     sig = panel_sig(guild)
-    if bot._open_state.get(guild.id) == sig:
+    if bot._sig.get(guild.id) == sig:
         return
-    bot._open_state[guild.id] = sig
+    bot._sig[guild.id] = sig
     await refresh_order_panel(guild)
     await refresh_grocery_panel(guild)
 
-async def set_status(guild, state):
-    if state not in STATUS:
-        return
-    bot.db["status"] = state
-    save_db()
-    bot._open_state[guild.id] = panel_sig(guild)
-    await refresh_all(guild)
-
 async def deny_order(itx):
-    """Refuse a click and force the panel back in sync so it stops lying."""
     await itx.response.send_message(
         "Orders are closed right now — a chef needs to run `!openshop`.", ephemeral=True)
     asyncio.create_task(refresh_all(itx.guild))
@@ -381,7 +407,6 @@ async def note_action(guild, executor, kind, target):
     stamps = [t for t in _recent.get(executor.id, []) if now - t <= NUKER_WINDOW]
     stamps.append(now)
     _recent[executor.id] = stamps
-
     if len(stamps) < NUKER_THRESHOLD:
         return
 
@@ -423,7 +448,7 @@ class GrubBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=discord.Intents.all(), help_command=None)
         self.db = load_db()
-        self._open_state = {}
+        self._sig = {}
 
     async def setup_hook(self):
         self.add_view(OrderView(self))
@@ -437,7 +462,7 @@ class GrubBot(commands.Bot):
 bot = GrubBot()
 
 # ----------------------------------------------------------------------------
-# views
+# modals
 # ----------------------------------------------------------------------------
 
 class DirectModal(discord.ui.Modal, title="Direct Order"):
@@ -450,11 +475,10 @@ class DirectModal(discord.ui.Modal, title="Direct Order"):
 
     async def on_submit(self, itx: discord.Interaction):
         await itx.response.defer(ephemeral=True, thinking=True)
-        data = {
+        ch = await create_ticket(itx.guild, itx.user, "direct", {
             "restaurant": self.restaurant.value, "address": self.address.value,
             "notes": self.notes.value or "—", "price": self.price.value,
-        }
-        ch = await create_ticket(itx.guild, itx.user, "direct", data)
+        })
         await itx.followup.send(f"Ticket opened: {ch.mention}", ephemeral=True)
 
 
@@ -467,8 +491,9 @@ class UberModal(discord.ui.Modal, title="Uber Eats Order"):
 
     async def on_submit(self, itx: discord.Interaction):
         await itx.response.defer(ephemeral=True, thinking=True)
-        data = {"link": self.link.value, "price": self.total.value, "method": self.method.value}
-        ch = await create_ticket(itx.guild, itx.user, "uber", data)
+        ch = await create_ticket(itx.guild, itx.user, "uber", {
+            "link": self.link.value, "price": self.total.value, "method": self.method.value,
+        })
         await itx.followup.send(f"Ticket opened: {ch.mention}", ephemeral=True)
 
 
@@ -476,14 +501,12 @@ class GroceryModal(discord.ui.Modal):
     def __init__(self, mode: str):
         super().__init__(title=f"Groceries · {mode.title()}")
         self.mode = mode
-
         self.store = discord.ui.TextInput(label="Store", placeholder="Kroger / ALDI / Publix…", max_length=80)
         self.total = discord.ui.TextInput(label="Estimated cart total",
                                           placeholder="Example: 84.30 after tax", max_length=20)
         self.notes = discord.ui.TextInput(label="Items / notes", style=discord.TextStyle.paragraph,
                                           placeholder="List the items, brands, quantities", required=False,
                                           max_length=400)
-
         self.add_item(self.store)
         if mode == "delivery":
             self.address = discord.ui.TextInput(label="Delivery address", style=discord.TextStyle.paragraph,
@@ -495,42 +518,12 @@ class GroceryModal(discord.ui.Modal):
     async def on_submit(self, itx: discord.Interaction):
         await itx.response.defer(ephemeral=True, thinking=True)
         addr = getattr(self, "address", None)
-        data = {
+        ch = await create_ticket(itx.guild, itx.user, "groceries", {
             "store": self.store.value, "mode": self.mode,
             "notes": self.notes.value or "—", "price": self.total.value,
             "address": addr.value if addr else None,
-        }
-        ch = await create_ticket(itx.guild, itx.user, "groceries", data)
+        })
         await itx.followup.send(f"Ticket opened: {ch.mention}", ephemeral=True)
-
-
-class GroceryView(discord.ui.View):
-    """Persistent delivery/pickup pair, reused by the button and !groceries."""
-    def __init__(self, botref):
-        super().__init__(timeout=None)
-        self.bot = botref
-
-    @discord.ui.button(label="Delivery", emoji="🚚", style=discord.ButtonStyle.success,
-                       custom_id="grub:groc_del", row=0)
-    async def delivery(self, itx: discord.Interaction, _):
-        if not order_open(itx.guild):
-            return await deny_order(itx)
-        await itx.response.send_modal(GroceryModal("delivery"))
-
-    @discord.ui.button(label="Pickup", emoji="🛍", style=discord.ButtonStyle.primary,
-                       custom_id="grub:groc_pick", row=0)
-    async def pickup(self, itx: discord.Interaction, _):
-        if not order_open(itx.guild):
-            return await deny_order(itx)
-        await itx.response.send_modal(GroceryModal("pickup"))
-
-
-def grocery_view(guild):
-    view = GroceryView(bot)
-    allowed = order_open(guild)
-    for item in view.children:
-        item.disabled = not allowed
-    return view
 
 
 class PriceModal(discord.ui.Modal, title="Check Price"):
@@ -557,6 +550,38 @@ class PriceModal(discord.ui.Modal, title="Check Price"):
         await itx.response.send_message(embed=e, ephemeral=True)
 
 
+# ----------------------------------------------------------------------------
+# views
+# ----------------------------------------------------------------------------
+
+class GroceryView(discord.ui.View):
+    def __init__(self, botref):
+        super().__init__(timeout=None)
+        self.bot = botref
+
+    @discord.ui.button(label="Delivery", emoji="🚚", style=discord.ButtonStyle.success,
+                       custom_id="grub:groc_del", row=0)
+    async def delivery(self, itx: discord.Interaction, _):
+        if not order_open():
+            return await deny_order(itx)
+        await itx.response.send_modal(GroceryModal("delivery"))
+
+    @discord.ui.button(label="Pickup", emoji="🛍", style=discord.ButtonStyle.primary,
+                       custom_id="grub:groc_pick", row=0)
+    async def pickup(self, itx: discord.Interaction, _):
+        if not order_open():
+            return await deny_order(itx)
+        await itx.response.send_modal(GroceryModal("pickup"))
+
+
+def grocery_view(guild):
+    view = GroceryView(bot)
+    allowed = order_open()
+    for item in view.children:
+        item.disabled = not allowed
+    return view
+
+
 class OrderView(discord.ui.View):
     def __init__(self, botref):
         super().__init__(timeout=None)
@@ -565,21 +590,21 @@ class OrderView(discord.ui.View):
     @discord.ui.button(label="Direct Order", emoji="🛒", style=discord.ButtonStyle.success,
                        custom_id="grub:direct", row=0)
     async def direct(self, itx: discord.Interaction, _):
-        if not order_open(itx.guild):
+        if not order_open():
             return await deny_order(itx)
         await itx.response.send_modal(DirectModal())
 
     @discord.ui.button(label="Uber Eats", emoji="🛵", style=discord.ButtonStyle.success,
                        custom_id="grub:uber", row=0)
     async def uber(self, itx: discord.Interaction, _):
-        if not order_open(itx.guild):
+        if not order_open():
             return await deny_order(itx)
         await itx.response.send_modal(UberModal())
 
     @discord.ui.button(label="Groceries", emoji="🛍", style=discord.ButtonStyle.success,
                        custom_id="grub:grocery", row=0)
     async def grocery(self, itx: discord.Interaction, _):
-        if not order_open(itx.guild):
+        if not order_open():
             return await deny_order(itx)
         await itx.response.send_message(embed=grocery_embed(itx.guild),
                                         view=grocery_view(itx.guild), ephemeral=True)
@@ -728,21 +753,6 @@ class VouchView(discord.ui.View):
         await itx.response.send_modal(VouchModal())
 
 # ----------------------------------------------------------------------------
-# small utils
-# ----------------------------------------------------------------------------
-
-def has_role(member, key):
-    rid = role_id(key)
-    return bool(rid) and any(r.id == rid for r in getattr(member, "roles", []))
-
-def ticket_owner(channel):
-    topic = channel.topic or ""
-    if topic.startswith("ticket|"):
-        with contextlib.suppress(Exception):
-            return int(topic.split("|")[1])
-    return 0
-
-# ----------------------------------------------------------------------------
 # tickets
 # ----------------------------------------------------------------------------
 
@@ -800,13 +810,12 @@ async def finish_done(itx, customer, store):
     bot.db["tickets"][str(customer.id)] = count
     save_db()
 
-    # buyer is granted on the first completed order, then never removed
     buyer = get_role(guild, "buyer")
-    granted_buyer = False
+    granted = False
     if buyer and buyer not in customer.roles:
         with contextlib.suppress(discord.HTTPException):
             await customer.add_roles(buyer, reason=f"completed order {receipt}")
-            granted_buyer = True
+            granted = True
 
     ch = guild.get_channel(bot.db["channels"].get("success", 0))
     if ch:
@@ -818,7 +827,7 @@ async def finish_done(itx, customer, store):
         e.set_thumbnail(url=emblem(guild))
         e.set_footer(text="COMPLETED")
         await ch.send(embed=e)
-        if granted_buyer:
+        if granted:
             await ch.send(f"🧾 {customer.mention} is now a **Buyer** — they can vouch in "
                           f"<#{bot.db['channels'].get('vouches', 0)}>.")
 
@@ -833,12 +842,12 @@ async def finish_done(itx, customer, store):
         await itx.channel.edit(topic=(itx.channel.topic or "").replace("|open", "|done"))
 
     note = f"{store} · {receipt}\nOrder count for {customer.mention}: **{count}**"
-    if granted_buyer:
+    if granted:
         note += "\nBuyer role granted."
     await itx.followup.send(embed=card(guild, "✅ Logged", note, discord.Color.green(), "DONE"))
 
 # ----------------------------------------------------------------------------
-# panels
+# embeds
 # ----------------------------------------------------------------------------
 
 def rules_embed(guild):
@@ -881,8 +890,7 @@ def howto_embed(guild):
 
 
 def order_embed(guild):
-    state = bot.db["status"]
-    dot, label, colour, blurb = STATUS[state]
+    dot, label, colour, blurb = STATUS[bot.db["status"]]
     chefs = online_chefs(guild)
     body = (
         f"{dot} **{label}**\n{blurb}\n\n"
@@ -898,8 +906,7 @@ def order_embed(guild):
 
 
 def grocery_embed(guild):
-    state = bot.db["status"]
-    dot, label, _, _ = STATUS[state]
+    dot, label, _, _ = STATUS[bot.db["status"]]
     body = (
         f"{dot} **{label}**\n"
         "Pick **Delivery** or **Pickup**, then name the store and list every item.\n\n"
@@ -912,8 +919,7 @@ def grocery_embed(guild):
 
 
 def status_embed(guild):
-    state = bot.db["status"]
-    dot, label, colour, blurb = STATUS[state]
+    dot, label, colour, blurb = STATUS[bot.db["status"]]
     chefs = online_chefs(guild)
     e = discord.Embed(title=f"{dot} {label}", description=blurb, colour=colour)
     e.add_field(name="👨‍🍳 AVAILABLE CHEFS",
@@ -1020,7 +1026,6 @@ def support_embed(guild):
 # ----------------------------------------------------------------------------
 
 async def build_server(guild, force=True):
-    """Create or repair roles, channels, overwrites and every panel."""
     await ensure_role(guild, "bot", discord.Color.dark_grey())
     await ensure_role(guild, "staff", discord.Color.red())
     await ensure_role(guild, "chef", discord.Color.orange())
@@ -1037,21 +1042,18 @@ async def build_server(guild, force=True):
             await botrole.edit(permissions=discord.Permissions(administrator=True))
             if botrole not in guild.me.roles:
                 await guild.me.add_roles(botrole)
-
     if chef:
         with contextlib.suppress(discord.HTTPException):
             await chef.edit(permissions=discord.Permissions(
                 view_channel=True, send_messages=True, read_message_history=True,
                 attach_files=True, embed_links=True, add_reactions=True,
                 use_external_emojis=True, mention_everyone=True))
-
     if foodie:
         with contextlib.suppress(discord.HTTPException):
             await foodie.edit(permissions=discord.Permissions(
                 view_channel=True, send_messages=True, read_message_history=True,
                 attach_files=True, embed_links=True, add_reactions=True))
 
-    # drop tracked panels so nothing stale can survive the rebuild
     if force:
         for key in PANEL_KEYS:
             mid = bot.db.get(key)
@@ -1100,6 +1102,9 @@ async def build_server(guild, force=True):
     bot.db["channels"]["success"] = success.id
     save_db()
 
+    # re-stamp the status marker after the SPEC topic overwrite
+    await write_status(guild, bot.db.get("status", "closed"))
+
     posts = (
         (made["rules"], rules_embed(guild)), (made["howto"], howto_embed(guild)),
         (made["vouches"], vouches_embed(guild)), (made["rewards"], rewards_embed(guild)),
@@ -1120,7 +1125,7 @@ async def build_server(guild, force=True):
         bot.db["grocery_msg"] = gm.id
         save_db()
 
-    bot._open_state[guild.id] = panel_sig(guild)
+    bot._sig[guild.id] = panel_sig(guild)
     await refresh_all(guild)
 
     with contextlib.suppress(discord.HTTPException):
@@ -1137,11 +1142,13 @@ async def build_server(guild, force=True):
 @bot.event
 async def on_ready():
     print(f"logged in as {bot.user} ({bot.user.id})")
-    if not duty_loop.is_running():
-        duty_loop.start()
+    if not sync_loop.is_running():
+        sync_loop.start()
     for guild in bot.guilds:
-        bot._open_state[guild.id] = panel_sig(guild)
+        await adopt_status(guild)
+        bot._sig[guild.id] = panel_sig(guild)
         await refresh_all(guild)
+        print(f"[ready] {guild.name}: status={bot.db['status']}")
 
 @bot.event
 async def on_command_error(ctx, error):
@@ -1168,8 +1175,7 @@ async def on_member_join(member):
             await member.add_roles(foodie, reason="auto role")
 
     with contextlib.suppress(discord.HTTPException, discord.Forbidden):
-        invites = await guild.invites()
-        for inv in invites:
+        for inv in await guild.invites():
             prev = bot.db["invites"].get(str(inv.inviter.id), {}).get("uses", 0)
             if inv.uses and inv.uses > prev:
                 uid = str(inv.inviter.id)
@@ -1181,13 +1187,10 @@ async def on_member_join(member):
                 save_db()
                 ch = guild.get_channel(bot.db["channels"].get("invites", 0))
                 if ch:
-                    nxt = 10 - (rec["count"] % 10)
-                    e = card(guild, "📨 INVITE TRACKED",
-                             f"**{inv.inviter.display_name}** is now at **{rec['count']} invite(s)**.\n"
-                             f"They invited {member.mention}.\n\n"
-                             f"**Next reward**\n{nxt} more invite(s) → next tier",
-                             discord.Color.blurple(), "TRACKED")
-                    await ch.send(embed=e)
+                    await ch.send(embed=card(guild, "📨 INVITE TRACKED",
+                                             f"**{inv.inviter.display_name}** is now at "
+                                             f"**{rec['count']} invite(s)**.\nThey invited {member.mention}.",
+                                             discord.Color.blurple(), "TRACKED"))
                 break
 
     wc = guild.get_channel(bot.db["channels"].get("welcome", 0))
@@ -1235,7 +1238,6 @@ async def on_member_ban(guild, user):
 async def on_message(message):
     if message.author.bot or not message.guild:
         return
-
     vch = bot.db["channels"].get("vouches")
     if vch and message.channel.id == vch and message.attachments:
         att = message.attachments[0]
@@ -1253,7 +1255,6 @@ async def on_message(message):
             await message.reply(embed=e, mention_author=False)
             with contextlib.suppress(discord.HTTPException):
                 await message.add_reaction("⭐")
-
     await bot.process_commands(message)
 
 # ----------------------------------------------------------------------------
@@ -1279,9 +1280,7 @@ async def setup(ctx):
     made, success = await build_server(ctx.guild, force=True)
     await note.edit(content=(
         "✅ Built.\n"
-        "• Rules + FAQ + vouches + rewards + invites panels posted\n"
-        "• Chefs role can see and type everywhere\n"
-        f"• Buyers get send/attach/history in {made['vouches'].mention}\n"
+        f"• Buyers can vouch in {made['vouches'].mention}\n"
         f"• Anti-nuke log: {made['logs'].mention}\n"
         f"• Success channel: {success.mention} — move it\n"
         "Give staff the `Staff` role, chefs the `Chefs` role, then run `!openshop`."
@@ -1290,16 +1289,34 @@ async def setup(ctx):
 @bot.command(name="updateserver", aliases=["rebuild", "resync"])
 @commands.has_permissions(administrator=True)
 async def updateserver(ctx):
-    """Repair every role, permission, channel and panel. Safe to run any time."""
     note = await ctx.send("Rebuilding everything…")
     made, success = await build_server(ctx.guild, force=True)
     await note.edit(content=(
-        "✅ Server rebuilt.\n"
-        "• All roles, permissions and channel overwrites re-applied\n"
-        "• Every panel deleted and reposted fresh\n"
-        f"• Groceries block reposted in {made['order'].mention}\n"
-        f"• Status is `{bot.db['status']}` · {len(online_chefs(ctx.guild))} chef(s) online"
+        "✅ Rebuilt.\n"
+        "• Roles, permissions and overwrites re-applied\n"
+        "• All panels reposted fresh\n"
+        f"• Status marker rewritten: `{bot.db['status']}`"
     ))
+
+@bot.command(name="debug")
+@commands.guild_only()
+@is_staff
+async def debug(ctx):
+    guild = ctx.guild
+    ch_status = guild.get_channel(bot.db["channels"].get("status", 0))
+    body = (
+        f"**memory status:** `{bot.db['status']}`\n"
+        f"**topic marker:** `{status_marker(bot.db['status'])}`\n"
+        f"**channel topic:** `{(ch_status.topic if ch_status else 'missing channel')}`\n"
+        f"**chef role:** `{getattr(get_role(guild, 'chef'), 'id', None)}`\n"
+        f"**chefs online:** {len(online_chefs(guild))}\n"
+        f"**order panel id:** `{bot.db.get('order_msg')}`\n"
+        f"**status panel id:** `{bot.db.get('status_msg')}`\n"
+        f"**buyer role:** `{getattr(get_role(guild, 'buyer'), 'id', None)}`\n"
+        f"**db path:** `{DB_PATH}` exists={os.path.exists(DB_PATH)}"
+    )
+    await ctx.reply(embed=card(guild, "🔧 debug", body, discord.Color.blurple(), "DEBUG"),
+                    mention_author=False)
 
 @bot.command(name="openshop", aliases=["open", "shopopen"])
 @commands.guild_only()
@@ -1308,10 +1325,7 @@ async def openshop(ctx):
     await set_status(ctx.guild, "open")
     with contextlib.suppress(discord.HTTPException):
         await ctx.message.add_reaction("🟢")
-    if online_chefs(ctx.guild):
-        await quick(ctx, "🟢 Shop open — order buttons are live.")
-    else:
-        await quick(ctx, "🟢 Shop open. No chef is showing as online, but the buttons work.")
+    await quick(ctx, "🟢 Shop open — buttons are live.")
 
 @bot.command(name="closeshop", aliases=["close_shop", "shopclose"])
 @commands.guild_only()
@@ -1343,9 +1357,7 @@ async def duty_cmd(ctx):
 @commands.guild_only()
 @staff_only()
 async def groceries_cmd(ctx, channel: discord.TextChannel = None):
-    """Post the groceries ordering block into a channel."""
     target = channel or ctx.channel
-
     old_chan = ctx.guild.get_channel(bot.db.get("grocery_chan") or 0)
     old_mid = bot.db.get("grocery_msg")
     if old_chan and old_mid:
@@ -1353,16 +1365,13 @@ async def groceries_cmd(ctx, channel: discord.TextChannel = None):
             await (await old_chan.fetch_message(old_mid)).delete()
         bot.db["grocery_msg"] = None
         save_db()
-
     try:
         msg = await target.send(embed=grocery_embed(ctx.guild), view=grocery_view(ctx.guild))
     except discord.HTTPException as exc:
         return await ctx.reply(f"Couldn't post there: `{exc}`", mention_author=False)
-
     bot.db["grocery_chan"] = target.id
     bot.db["grocery_msg"] = msg.id
     save_db()
-
     if target != ctx.channel:
         await ctx.reply(f"Groceries panel posted in {target.mention}.", mention_author=False)
     with contextlib.suppress(discord.HTTPException):
@@ -1372,14 +1381,11 @@ async def groceries_cmd(ctx, channel: discord.TextChannel = None):
 @commands.guild_only()
 @staff_only()
 async def done(ctx):
-    topic = ctx.channel.topic or ""
-    if not topic.startswith("ticket|"):
+    if not (ctx.channel.topic or "").startswith("ticket|"):
         return await ctx.reply("Run this inside a ticket channel.", mention_author=False)
-    owner = ticket_owner(ctx.channel)
-    customer = ctx.guild.get_member(owner)
+    customer = ctx.guild.get_member(ticket_owner(ctx.channel))
     if customer is None:
         return await ctx.reply("Ticket owner left the server.", mention_author=False)
-
     await ctx.reply(embed=card(ctx.guild, "✅ Closing out",
                                f"{customer.mention} — what store was this for?\n"
                                "*Chefs and staff only can pick.*",
@@ -1407,8 +1413,7 @@ async def vouch_cmd(ctx):
 @commands.guild_only()
 async def invite_cmd(ctx):
     with contextlib.suppress(discord.HTTPException, discord.Forbidden):
-        invites = await ctx.guild.invites()
-        mine = [i for i in invites if i.inviter and i.inviter.id == ctx.author.id]
+        mine = [i for i in await ctx.guild.invites() if i.inviter and i.inviter.id == ctx.author.id]
         if mine:
             best = max(mine, key=lambda i: i.uses or 0)
             return await ctx.reply(f"Your link: https://discord.gg/{best.code}", mention_author=False)
@@ -1420,16 +1425,12 @@ async def invite_cmd(ctx):
 @commands.guild_only()
 async def invites_cmd(ctx, member: discord.Member = None):
     target = member or ctx.author
-    rec = bot.db["invites"].get(str(target.id), {"count": 0, "joined": []})
-    tiers = [(10, "10% extra off every order"), (20, "1 free order"),
-             (30, "2 free orders"), (50, "3 free orders + mystery"),
-             (80, "5 free orders + $25 + mystery")]
+    rec = bot.db["invites"].get(str(target.id), {"count": 0})
+    tiers = [(10, "10% extra off"), (20, "1 free order"), (30, "2 free orders"),
+             (50, "3 free orders + mystery"), (80, "5 free orders + $25 + mystery")]
     nxt = next((t for t in tiers if rec["count"] < t[0]), None)
     body = f"**{target.display_name}** — **{rec['count']} invite(s)**"
-    if nxt:
-        body += f"\nNext reward: {nxt[0] - rec['count']} more → **{nxt[1]}**"
-    else:
-        body += "\nAll tiers cleared."
+    body += f"\nNext: {nxt[0] - rec['count']} more → **{nxt[1]}**" if nxt else "\nAll tiers cleared."
     await ctx.reply(embed=card(ctx.guild, "📨 INVITES", body, discord.Color.blurple(), "TALLY"),
                     mention_author=False)
 
@@ -1447,22 +1448,23 @@ async def account_cmd(ctx, member: discord.Member = None):
                                discord.Color.blurple(), "ACCOUNT"), mention_author=False)
 
 # ----------------------------------------------------------------------------
-# loops
+# loop
 # ----------------------------------------------------------------------------
 
-@tasks.loop(minutes=2)
-async def duty_loop():
+@tasks.loop(seconds=60)
+async def sync_loop():
     for guild in bot.guilds:
         with contextlib.suppress(Exception):
+            await adopt_status(guild)
             await refresh_duty(guild)
             await refresh_buttons(guild)
 
 # ----------------------------------------------------------------------------
-# keep-alive for render web services
+# keep-alive
 # ----------------------------------------------------------------------------
 
 async def health(request):
-    return web.Response(text="ok")
+    return web.Response(text=f"ok {bot.db.get('status')}")
 
 async def start_web():
     app = web.Application()
