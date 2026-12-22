@@ -1300,7 +1300,7 @@ async def updateserver(ctx):
 
 @bot.command(name="debug")
 @commands.guild_only()
-@is_staff
+@staff_only()
 async def debug(ctx):
     guild = ctx.guild
     ch_status = guild.get_channel(bot.db["channels"].get("status", 0))
