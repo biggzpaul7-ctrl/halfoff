@@ -20,6 +20,13 @@ import discord
 from discord.ext import commands, tasks
 from aiohttp import web
 
+try:
+    from discord.ui import FileUpload
+    HAS_UPLOAD = True
+except Exception:
+    FileUpload = None
+    HAS_UPLOAD = False
+
 # ----------------------------------------------------------------------------
 # config
 # ----------------------------------------------------------------------------
@@ -30,7 +37,6 @@ PORT = int(os.getenv("PORT", "0") or 0)
 DB_PATH = os.getenv("DB_PATH", "data.json")
 WHITELIST = {int(x) for x in os.getenv("ANTINUKE_WHITELIST", "").split(",") if x.strip().isdigit()}
 
-# public base for short links: set BASE_URL, or Render supplies RENDER_EXTERNAL_URL
 BASE_URL = (os.getenv("BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 if not BASE_URL and PORT:
     BASE_URL = f"http://localhost:{PORT}"
@@ -42,6 +48,7 @@ GROCERY_PCT, GROCERY_MIN = 55, 20.0
 NUKER_WINDOW = 20
 NUKER_THRESHOLD = 3
 DM_DELAY = 0.45
+VOUCH_CLEANUP = 5
 CODE_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789"
 URL_RE = re.compile(r"^https?://[^\s]+$", re.I)
 
@@ -107,6 +114,15 @@ SPEC = [
 ]
 
 PANEL_KEYS = ("order_msg", "status_msg", "duty_msg", "grocery_msg", "vouch_msg")
+
+# unique footer text per panel, used to relocate a panel after a DB wipe
+FOOTERS = {
+    "order_msg": "ORDER HERE · PICK A METHOD",
+    "status_msg": "!openshop · !closeshop · !shopdown",
+    "duty_msg": "LIVE BOARD",
+    "grocery_msg": "DELIVERY OR PICKUP",
+    "vouch_msg": "REAL ORDERS · REAL PROOF",
+}
 
 ROLES = {
     "chef": "👨‍🍳 Chefs",
@@ -302,8 +318,15 @@ def order_open():
     return bot.db.get("status") == "open"
 
 def has_role(member, key):
+    """Matches by cached id, then by role name so a wiped DB can't lock chefs out."""
+    name = ROLES.get(key)
     rid = bot.db["roles"].get(key)
-    return bool(rid) and any(r.id == rid for r in getattr(member, "roles", []))
+    for r in getattr(member, "roles", []):
+        if rid and r.id == rid:
+            return True
+        if name and r.name == name:
+            return True
+    return False
 
 def is_staff(member):
     return (has_role(member, "chef") or has_role(member, "staff")
@@ -407,35 +430,55 @@ async def set_status(guild, state):
     await refresh_all(guild)
 
 # ----------------------------------------------------------------------------
-# panel plumbing
+# panel plumbing - edit in place, never repost unless the message is truly gone
 # ----------------------------------------------------------------------------
+
+async def locate_panel(channel, key):
+    """Stored id first, then a footer scan so a wiped DB doesn't cause a repost."""
+    mid = bot.db.get(key)
+    if mid:
+        try:
+            return await channel.fetch_message(mid)
+        except discord.HTTPException:
+            pass
+
+    marker = FOOTERS.get(key)
+    if not marker:
+        return None
+
+    matches = []
+    try:
+        async for m in channel.history(limit=40):
+            if m.author.id != bot.user.id:
+                continue
+            if any(e.footer and e.footer.text == marker for e in m.embeds):
+                matches.append(m)
+    except discord.HTTPException:
+        return None
+
+    if not matches:
+        return None
+
+    # drop duplicates left behind by older builds
+    for extra in matches[1:]:
+        with contextlib.suppress(discord.HTTPException):
+            await extra.delete()
+    return matches[0]
 
 async def edit_or_send(channel, key, **kwargs):
     if channel is None:
         return None
-    mid = bot.db.get(key)
-    view = kwargs.get("view")
 
-    if mid:
-        msg = None
+    msg = await locate_panel(channel, key)
+    if msg is not None:
         try:
-            msg = await channel.fetch_message(mid)
+            edited = await msg.edit(**kwargs)
         except discord.HTTPException:
-            msg = None
-        if msg is not None:
             edited = None
-            try:
-                edited = await msg.edit(**kwargs)
-            except discord.HTTPException:
-                edited = None
-            if edited is not None:
-                if view is None:
-                    return edited
-                got = sum(len(row.children) for row in edited.components)
-                if got == len(view.children):
-                    return edited
-            with contextlib.suppress(discord.HTTPException):
-                await msg.delete()
+        if edited is not None:
+            bot.db[key] = edited.id
+            save_db()
+            return edited
 
     try:
         msg = await channel.send(**kwargs)
@@ -677,6 +720,73 @@ class PriceModal(discord.ui.Modal, title="Check Price"):
         await itx.response.send_message(embed=e, ephemeral=True)
 
 
+class VouchModal(discord.ui.Modal):
+    """Rating, note and an optional photo drop."""
+
+    def __init__(self, with_upload=True):
+        super().__init__(title="Leave a vouch")
+        self.rating = discord.ui.TextInput(label="Rating 1-5", placeholder="5", max_length=1)
+        self.note = discord.ui.TextInput(label="Short note", placeholder="Fast, hot, no issues…", max_length=120)
+        self.add_item(self.rating)
+        self.add_item(self.note)
+
+        self.photo = None
+        if with_upload and HAS_UPLOAD:
+            with contextlib.suppress(Exception):
+                self.photo = FileUpload(label="Photo of the food", required=False, max_values=1)
+                self.add_item(self.photo)
+
+    async def on_submit(self, itx: discord.Interaction):
+        await itx.response.defer(ephemeral=True, thinking=True)
+        ch = get_channel(itx.guild, "vouches")
+        if not ch:
+            return await itx.followup.send("Vouch channel missing — run `!updateserver`.", ephemeral=True)
+
+        attachment = None
+        if self.photo is not None:
+            with contextlib.suppress(Exception):
+                if self.photo.values:
+                    attachment = self.photo.values[0]
+
+        if attachment is None:
+            async for m in ch.history(limit=60):
+                if m.author.id == itx.user.id and m.attachments:
+                    attachment = m.attachments[0]
+                    break
+
+        bot.db["vouch_seq"] += 1
+        count = bump("vouches", itx.user.id)
+        bot.db["vouch_total"] += 1
+        save_db()
+
+        e = discord.Embed(title=f"VOUCH #{bot.db['vouch_seq']} · {itx.user.display_name}",
+                          description=f"⭐ **{self.rating.value}/5**\n> {self.note.value}",
+                          colour=discord.Color.gold())
+        e.add_field(name="VOUCHES", value=f"✅ {min(count, 10)}/10 · !account")
+        e.set_thumbnail(url=emblem(itx.guild))
+        e.set_footer(text=f"VOUCHED · {datetime.datetime.now(datetime.timezone.utc):%b %d %Y}")
+
+        file = None
+        if attachment is not None:
+            with contextlib.suppress(Exception):
+                file = await attachment.to_file()
+            if file is None:
+                e.set_image(url=attachment.url)
+
+        try:
+            if file is not None:
+                await ch.send(embed=e, file=file)
+            else:
+                await ch.send(embed=e)
+        except discord.HTTPException as exc:
+            return await itx.followup.send(f"Couldn't post the vouch: `{exc}`", ephemeral=True)
+
+        if count == 10:
+            with contextlib.suppress(discord.HTTPException):
+                await ch.send(f"🎉 {itx.user.mention} hit **10 vouches** — free order up to $35 unlocked.")
+        await itx.followup.send("Vouch posted. Thank you.", ephemeral=True)
+
+
 # ----------------------------------------------------------------------------
 # views
 # ----------------------------------------------------------------------------
@@ -833,42 +943,6 @@ class TicketView(discord.ui.View):
             await itx.channel.delete(reason=f"closed by {itx.user}")
 
 
-class VouchModal(discord.ui.Modal, title="Leave a vouch"):
-    rating = discord.ui.TextInput(label="Rating 1-5", placeholder="5", max_length=1)
-    note = discord.ui.TextInput(label="Short note", placeholder="Fast, hot, no issues…", max_length=120)
-
-    async def on_submit(self, itx: discord.Interaction):
-        await itx.response.defer(ephemeral=True, thinking=True)
-        ch = get_channel(itx.guild, "vouches")
-        if not ch:
-            return await itx.followup.send("Vouch channel missing — run `!updateserver`.", ephemeral=True)
-
-        image = None
-        async for m in ch.history(limit=60):
-            if m.author.id == itx.user.id and m.attachments:
-                image = m.attachments[0]
-                break
-
-        bot.db["vouch_seq"] += 1
-        count = bump("vouches", itx.user.id)
-        bot.db["vouch_total"] += 1
-        save_db()
-
-        e = discord.Embed(title=f"VOUCH #{bot.db['vouch_seq']} · {itx.user.display_name}",
-                          description=f"⭐ **{self.rating.value}/5**\n> {self.note.value}",
-                          colour=discord.Color.gold())
-        e.add_field(name="VOUCHES", value=f"✅ {min(count, 10)}/10 · !account")
-        if image:
-            e.set_image(url=image.url)
-        e.set_thumbnail(url=emblem(itx.guild))
-        e.set_footer(text=f"VOUCHED · {datetime.datetime.now(datetime.timezone.utc):%b %d %Y}")
-
-        await ch.send(embed=e)
-        if count == 10:
-            await ch.send(f"🎉 {itx.user.mention} hit **10 vouches** — free order up to $35 unlocked.")
-        await itx.followup.send("Vouch posted. Thank you.", ephemeral=True)
-
-
 class VouchView(discord.ui.View):
     def __init__(self, botref):
         super().__init__(timeout=None)
@@ -877,7 +951,12 @@ class VouchView(discord.ui.View):
     @discord.ui.button(label="Vouch", emoji="⭐", style=discord.ButtonStyle.success,
                        custom_id="grub:vouch")
     async def vouch(self, itx: discord.Interaction, _):
-        await itx.response.send_modal(VouchModal())
+        try:
+            await itx.response.send_modal(VouchModal(with_upload=True))
+        except Exception:
+            if not itx.response.is_done():
+                with contextlib.suppress(Exception):
+                    await itx.response.send_modal(VouchModal(with_upload=False))
 
 # ----------------------------------------------------------------------------
 # tickets
@@ -1039,7 +1118,7 @@ def order_embed(guild):
         "3. Chef claims → bill → pay with note **DONATION** → served\n\n"
         f"👨‍🍳 **CHEFS ON DUTY**\n{', '.join(m.mention for m in chefs) if chefs else 'Nobody clocked in.'}"
     )
-    return card(guild, "🍔 ORDER HERE", body, colour, "ORDER HERE · PICK A METHOD")
+    return card(guild, "🍔 ORDER HERE", body, colour, FOOTERS["order_msg"])
 
 
 def grocery_embed(guild):
@@ -1052,7 +1131,7 @@ def grocery_embed(guild):
         "Send the item list, brand and quantities in the ticket notes.\n"
         "Pay after the bill. Payment note: **DONATION**."
     )
-    return card(guild, "🛍 GROCERIES", body, discord.Color.green(), "DELIVERY OR PICKUP")
+    return card(guild, "🛍 GROCERIES", body, discord.Color.green(), FOOTERS["grocery_msg"])
 
 
 def status_embed(guild):
@@ -1063,7 +1142,7 @@ def status_embed(guild):
                 value="\n".join(m.mention for m in chefs) if chefs else "No chefs on duty.")
     e.add_field(name="CLOCKED IN", value=f"{len(chefs)} chef(s) available now")
     e.set_thumbnail(url=emblem(guild))
-    e.set_footer(text="!openshop · !closeshop · !shopdown")
+    e.set_footer(text=FOOTERS["status_msg"])
     return e
 
 
@@ -1075,7 +1154,7 @@ def duty_embed(guild):
     else:
         body = "🔴 **No chefs on duty.**\nOrdering opens again when someone clocks in."
     return card(guild, "👨‍🍳 CHEFS ON DUTY", body,
-                discord.Color.green() if chefs else discord.Color.red(), "LIVE BOARD")
+                discord.Color.green() if chefs else discord.Color.red(), FOOTERS["duty_msg"])
 
 
 def vouches_embed(guild):
@@ -1083,12 +1162,12 @@ def vouches_embed(guild):
         f"**{bot.db['vouch_total']} verified vouches.**\n\n"
         "⭐ **HOW TO VOUCH**\n"
         "1. Post a screenshot of your food here\n"
-        "2. Tap **Vouch** and give a 1–5 rating\n"
+        "2. Tap **Vouch**, drop the photo and give a 1–5 rating\n"
         "3. One vouch per order, photo required\n\n"
         "🎁 **10 VOUCHES = 1 FREE ORDER UP TO $35.00**\n\n"
         "🔎 **CHECK YOUR COUNT**\nUse `!account`."
     )
-    return card(guild, "CUSTOMER VOUCHES", body, discord.Color.gold(), "REAL ORDERS · REAL PROOF")
+    return card(guild, "CUSTOMER VOUCHES", body, discord.Color.gold(), FOOTERS["vouch_msg"])
 
 
 def rewards_embed(guild):
@@ -1378,6 +1457,7 @@ async def on_member_ban(guild, user):
 async def on_message(message):
     if message.author.bot or not message.guild:
         return
+
     vch = get_channel(message.guild, "vouches")
     if vch and message.channel.id == vch.id and message.attachments:
         att = message.attachments[0]
@@ -1386,15 +1466,22 @@ async def on_message(message):
             bot.db["vouch_total"] += 1
             count = bump("vouches", message.author.id)
             save_db()
+
             e = discord.Embed(title=f"VOUCH #{bot.db['vouch_seq']} · {message.author.display_name}",
                               description="✅ proof attached", colour=discord.Color.gold())
             e.add_field(name="VOUCHES", value=f"✅ {min(count, 10)}/10 · !account")
             e.set_image(url=att.url)
             e.set_thumbnail(url=emblem(message.guild))
             e.set_footer(text="VOUCHED · REAL PROOF")
-            await message.reply(embed=e, mention_author=False)
-            with contextlib.suppress(discord.HTTPException):
-                await message.add_reaction("⭐")
+
+            try:
+                await vch.send(embed=e)
+                await asyncio.sleep(VOUCH_CLEANUP)
+                with contextlib.suppress(discord.HTTPException):
+                    await message.delete()
+            except discord.HTTPException as exc:
+                print(f"[vouch] {exc!r}")
+
     await bot.process_commands(message)
 
 # ----------------------------------------------------------------------------
@@ -1428,7 +1515,6 @@ async def commands_cmd(ctx):
 @bot.command(name="convertlink", aliases=["shorten", "shortlink"])
 @commands.guild_only()
 async def convertlink(ctx, url: str = None):
-    """Turn any link into a munchies short link."""
     if not url:
         return await ctx.reply("Usage: `!convertlink <url>`", mention_author=False)
 
@@ -1438,18 +1524,12 @@ async def convertlink(ctx, url: str = None):
         return await ctx.reply("That doesn't look like a link.", mention_author=False)
 
     code = new_code()
-    bot.db["links"][code] = {
-        "url": url,
-        "by": ctx.author.id,
-        "hits": 0,
-        "ts": int(time.time()),
-    }
+    bot.db["links"][code] = {"url": url, "by": ctx.author.id, "hits": 0, "ts": int(time.time())}
     save_db()
 
-    short = short_url(code)
     e = discord.Embed(title="🔗 Link converted", colour=discord.Color.green())
     e.add_field(name="Original", value=url[:1000], inline=False)
-    e.add_field(name="Short link", value=short, inline=False)
+    e.add_field(name="Short link", value=short_url(code), inline=False)
     e.add_field(name="Clicks", value="0", inline=True)
     e.set_thumbnail(url=emblem(ctx.guild))
     e.set_footer(text="munchies links" if BASE_URL else "set BASE_URL for public links")
@@ -1462,10 +1542,8 @@ async def links_cmd(ctx):
     rows = sorted(bot.db["links"].items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:10]
     if not rows:
         return await ctx.reply("No short links yet. Use `!convertlink <url>`.", mention_author=False)
-    body = "\n".join(
-        f"`/r/{code}` — **{rec.get('hits', 0)}** click(s) — {rec['url'][:60]}"
-        for code, rec in rows
-    )
+    body = "\n".join(f"`/r/{code}` — **{rec.get('hits', 0)}** click(s) — {rec['url'][:60]}"
+                     for code, rec in rows)
     await ctx.reply(embed=card(ctx.guild, "🔗 Recent links", body, discord.Color.blurple(), "LINKS"),
                     mention_author=False)
 
@@ -1658,7 +1736,7 @@ async def close_cmd(ctx):
 @bot.command(name="vouch")
 @commands.guild_only()
 async def vouch_cmd(ctx):
-    await ctx.reply("Use the ⭐ **Vouch** button in the vouches channel — attach your photo there first.",
+    await ctx.reply("Use the ⭐ **Vouch** button in the vouches channel — post your photo, then tap it.",
                     mention_author=False)
 
 @bot.command(name="invite")
@@ -1712,7 +1790,7 @@ async def sync_loop():
             await refresh_buttons(guild)
 
 # ----------------------------------------------------------------------------
-# web (keep-alive + link redirects)
+# web
 # ----------------------------------------------------------------------------
 
 async def health(request):
